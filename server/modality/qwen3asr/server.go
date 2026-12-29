@@ -85,6 +85,7 @@ func StartServer(ctx context.Context, modelDir string) (*Server, error) {
 	if err := s.spawn(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
+	loopbackproc.DefaultRegistry.Register(s.proc)
 	return s, nil
 }
 
@@ -178,6 +179,14 @@ func (s *Server) Loading() bool {
 	return s.proc.Loading()
 }
 
+// Status returns a point-in-time snapshot of the underlying process lifecycle.
+func (s *Server) Status() loopbackproc.Status {
+	if s == nil {
+		return loopbackproc.Status{State: loopbackproc.StateRetired}
+	}
+	return s.proc.Status()
+}
+
 // Transcribe posts one WAV. language is a canonical name such as English.
 func (s *Server) Transcribe(ctx context.Context, wav []byte, language string) (string, error) {
 	if s == nil {
@@ -193,6 +202,8 @@ func (s *Server) Transcribe(ctx context.Context, wav []byte, language string) (s
 	if err := s.reviveIfWedged(ctx); err != nil {
 		return "", err
 	}
+	s.proc.Touch()
+	defer s.proc.Touch()
 	base = s.proc.BaseURL()
 	return PostTranscribe(ctx, s.client, base, wav, language)
 }
@@ -264,6 +275,7 @@ func (s *Server) Close() {
 		return
 	}
 	s.proc.Close()
+	loopbackproc.DefaultRegistry.Unregister(s.proc)
 }
 
 func (s *Server) stderr() string {

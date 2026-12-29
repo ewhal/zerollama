@@ -263,6 +263,7 @@ func StartServer(ctx context.Context, modelPath string) (*Server, error) {
 	if err := s.spawn(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
+	loopbackproc.DefaultRegistry.Register(s.proc)
 	return s, nil
 }
 
@@ -322,6 +323,14 @@ func (s *Server) Loading() bool {
 	return s.proc.Loading()
 }
 
+// Status returns a point-in-time snapshot of the underlying process lifecycle.
+func (s *Server) Status() loopbackproc.Status {
+	if s == nil {
+		return loopbackproc.Status{State: loopbackproc.StateRetired}
+	}
+	return s.proc.Status()
+}
+
 // Score posts one chunk.
 func (s *Server) Score(ctx context.Context, session string, pcm []byte, rate int, threshold float64) (int, error) {
 	if err := s.Wait(ctx); err != nil {
@@ -332,6 +341,8 @@ func (s *Server) Score(ctx context.Context, session string, pcm []byte, rate int
 	if !alive {
 		return -1, errors.New("neural-vad is not running")
 	}
+	s.proc.Touch()
+	defer s.proc.Touch()
 	payload, _ := json.Marshal(map[string]any{
 		"session":   session,
 		"rate":      rate,
@@ -373,6 +384,8 @@ func (s *Server) Reset(ctx context.Context, session string) error {
 	if err := s.Wait(ctx); err != nil {
 		return err
 	}
+	s.proc.Touch()
+	defer s.proc.Touch()
 	base := s.proc.BaseURL()
 	client := s.client
 	payload, _ := json.Marshal(map[string]string{"session": session})
@@ -399,6 +412,7 @@ func (s *Server) Close() {
 		return
 	}
 	s.proc.Close()
+	loopbackproc.DefaultRegistry.Unregister(s.proc)
 }
 
 func (s *Server) stderr() string {

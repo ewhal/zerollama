@@ -56,6 +56,7 @@ func StartServer(ctx context.Context, bin, modelPath string) (*Server, error) {
 	if err := s.spawn(ctx); err != nil {
 		return nil, err
 	}
+	loopbackproc.DefaultRegistry.Register(s.proc)
 	return s, nil
 }
 
@@ -102,6 +103,14 @@ func (s *Server) Retired() bool {
 	return s.proc.Retired()
 }
 
+// Status returns a point-in-time snapshot of the underlying process lifecycle.
+func (s *Server) Status() loopbackproc.Status {
+	if s == nil {
+		return loopbackproc.Status{State: loopbackproc.StateRetired}
+	}
+	return s.proc.Status()
+}
+
 // Transcribe posts one WAV to /inference.
 func (s *Server) Transcribe(ctx context.Context, wav []byte, language string) (string, error) {
 	if s == nil {
@@ -117,6 +126,7 @@ func (s *Server) Transcribe(ctx context.Context, wav []byte, language string) (s
 	if !alive {
 		return "", fmt.Errorf("whisper-server is not running")
 	}
+	s.proc.Touch()
 	text, err := PostInference(ctx, s.client, base, wav, language)
 	if errors.Is(err, ErrBadAudio) {
 		s.retire()
@@ -124,7 +134,9 @@ func (s *Server) Transcribe(ctx context.Context, wav []byte, language string) (s
 	}
 	if err != nil && isDeadConn(err) {
 		s.markDown(err)
+		return "", err
 	}
+	s.proc.Touch()
 	return text, err
 }
 
@@ -146,6 +158,7 @@ func (s *Server) Close() {
 		return
 	}
 	s.proc.Close()
+	loopbackproc.DefaultRegistry.Unregister(s.proc)
 }
 
 func (s *Server) retire() {

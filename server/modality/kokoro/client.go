@@ -339,6 +339,7 @@ func StartServer(ctx context.Context, modelPath, voicesPath, defaultVoice string
 	if err := s.spawn(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
+	loopbackproc.DefaultRegistry.Register(s.proc)
 	return s, nil
 }
 
@@ -400,6 +401,14 @@ func (s *Server) Loading() bool {
 	return s.proc.Loading()
 }
 
+// Status returns a point-in-time snapshot of the underlying process lifecycle.
+func (s *Server) Status() loopbackproc.Status {
+	if s == nil {
+		return loopbackproc.Status{State: loopbackproc.StateRetired}
+	}
+	return s.proc.Status()
+}
+
 // CloseShared stops the shared process. Tests use it so the next speak starts clean.
 func CloseShared() {
 	defaultShared.mu.Lock()
@@ -434,6 +443,8 @@ func (s *Server) Speak(ctx context.Context, text, voice, lang, phonemes, emotion
 	if !alive {
 		return nil, 0, errors.New("kokoro is not running")
 	}
+	s.proc.Touch()
+	defer s.proc.Touch()
 	payload, _ := json.Marshal(speakPayload(text, voice, lang, phonemes, emotion, speed, false))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/speak", bytes.NewReader(payload))
 	if err != nil {
@@ -498,6 +509,8 @@ func (s *Server) SpeakStream(ctx context.Context, text, voice, lang, phonemes, e
 	if !alive {
 		return errors.New("kokoro is not running")
 	}
+	s.proc.Touch()
+	defer s.proc.Touch()
 	payload, _ := json.Marshal(speakPayload(text, voice, lang, phonemes, emotion, speed, true))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/speak", bytes.NewReader(payload))
 	if err != nil {
@@ -567,6 +580,7 @@ func (s *Server) Close() {
 		return
 	}
 	s.proc.Close()
+	loopbackproc.DefaultRegistry.Unregister(s.proc)
 }
 
 func speakPayload(text, voice, lang, phonemes, emotion string, speed float64, stream bool) map[string]any {
