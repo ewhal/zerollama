@@ -8,6 +8,7 @@ from runtime.llama_patch_health import (
     binary_embeds_cuda_graph_invalidate_route,
     binary_embeds_needles,
     binary_embeds_seq_copy_route,
+    find_duplicate_patch_prefixes,
     in_tree_patch_markers,
     list_patch_files,
     llama_patch_health,
@@ -170,3 +171,34 @@ def test_llama_patch_health_fails_missing_in_tree(tmp_path: Path, monkeypatch):
     report = llama_patch_health(repo)
     assert report["status"] == "fail"
     assert any("in-tree marker missing" in i for i in report["issues"])
+
+
+def test_find_duplicate_patch_prefixes():
+    dups = find_duplicate_patch_prefixes(
+        [
+            "0001-base.patch",
+            "0001-late-fix.patch",
+            "0002-clean.patch",
+            "0254-a.patch",
+            "0254-b.patch",
+            "README.md",
+        ]
+    )
+    assert dups == {
+        "0001": ["0001-base.patch", "0001-late-fix.patch"],
+        "0254": ["0254-a.patch", "0254-b.patch"],
+    }
+
+
+def test_llama_patch_health_warns_duplicate_prefixes(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("LLAMA_SERVER_BIN", raising=False)
+    repo = tmp_path / "zerollama"
+    (repo / "llama" / "patches").mkdir(parents=True)
+    (repo / "llama" / "patches" / "0001-a.patch").write_text("x\n")
+    (repo / "llama" / "patches" / "0001-b.patch").write_text("x\n")
+    (repo / "Makefile.sync").write_text(
+        "FETCH_HEAD=abc\nFETCH_REF=abc123\nBUILD_NUMBER=1\n", encoding="utf-8"
+    )
+    report = llama_patch_health(repo)
+    assert "0001" in report["duplicate_patch_prefixes"]
+    assert any("duplicate numeric prefixes" in w for w in report["warnings"])

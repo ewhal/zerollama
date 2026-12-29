@@ -86,6 +86,23 @@ def list_patch_files(repo: Path | None = None) -> list[str]:
     return sorted(p.name for p in patch_dir.glob("*.patch"))
 
 
+def find_duplicate_patch_prefixes(patches: list[str]) -> dict[str, list[str]]:
+    """Return numeric patch prefixes (e.g. '0001') shared by more than one patch file.
+
+    WHY: Makefile.sync applies llama/patches/*.patch in lexicographical order.
+    Duplicate prefixes happen when `git format-patch -1` is dropped into the
+    series without `--start-number`, causing late fixes to sort ahead of the
+    patches they depend on.
+    """
+    by_prefix: dict[str, list[str]] = {}
+    for name in patches:
+        m = re.match(r"^(\d+)-", name)
+        if not m:
+            continue
+        by_prefix.setdefault(m.group(1), []).append(name)
+    return {k: v for k, v in sorted(by_prefix.items()) if len(v) > 1}
+
+
 def in_tree_patch_markers(repo: Path | None = None) -> dict[str, bool]:
     root = _repo_root(repo)
     out: dict[str, bool] = {}
@@ -381,6 +398,7 @@ def llama_patch_health(
     root = _repo_root(repo)
     fetch_head, fetch_ref = _read_makefile_sync(root)
     patches = list_patch_files(root)
+    duplicate_prefixes = find_duplicate_patch_prefixes(patches)
     missing_required = [
         sub for sub in _REQUIRED_PATCH_SUBSTRINGS
         if not any(sub in name for name in patches)
@@ -416,6 +434,12 @@ def llama_patch_health(
 
     if not patches and not external_install:
         issues.append("no llama/patches/*.patch files found")
+    if duplicate_prefixes and not external_install:
+        dups_desc = ", ".join(f"{k} ({len(v)}x)" for k, v in duplicate_prefixes.items())
+        warnings.append(
+            f"duplicate numeric prefixes in llama/patches/: {dups_desc} — "
+            "re-export series with `make -f Makefile.sync format-patches` so `git am` order stays deterministic"
+        )
     if missing_required and not external_install:
         issues.append(f"missing required patch files (substring): {missing_required}")
     if not external_install:
@@ -557,6 +581,7 @@ def llama_patch_health(
         "makefile_sync_fetch_ref": fetch_ref,
         "patch_files_count": len(patches),
         "patch_files": patches,
+        "duplicate_patch_prefixes": duplicate_prefixes,
         "required_patches_ok": not missing_required,
         "in_tree_markers": in_tree,
         "vendor": vendor,
@@ -595,6 +620,7 @@ def llama_patch_health_summary(
         "deployment_mode": full.get("deployment_mode"),
         "llama_cpp_version": full["llama_cpp_version"],
         "patch_files_count": full["patch_files_count"],
+        "duplicate_patch_prefixes": full.get("duplicate_patch_prefixes", {}),
         "required_patches_ok": full["required_patches_ok"],
         "in_tree_markers": full["in_tree_markers"],
         "vendor_present": full["vendor"]["present"],
