@@ -2773,6 +2773,7 @@ func NewCLI() *cobra.Command {
 		describeCmd,
 		NewRepairCommand(),
 		NewBlobsCommand(),
+		NewConfigCommand(),
 		NewFleetCommand(),
 		NewStorageCommand(),
 		NewWeightsCommand(),
