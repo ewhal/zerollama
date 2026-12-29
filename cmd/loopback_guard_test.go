@@ -3,11 +3,15 @@ package cmd
 import (
 	"net"
 	"net/url"
+	"runtime"
 	"strconv"
 	"testing"
 )
 
 func TestClaimLoopbackGuardsHoldsConnectable(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("loopback guards are darwin-only")
+	}
 	probe, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

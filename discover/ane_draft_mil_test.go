@@ -4,7 +4,7 @@ import "testing"
 
 func TestDraftMILBlockers(t *testing.T) {
 	b := draftMILBlockers(false, true, true)
-	if len(b) != 1 || b[0] != "eagle3 drafter GGUF missing" {
+	if len(b) != 1 || b[0] != "draft sidecar GGUF missing" {
 		t.Fatalf("sidecar blocker: %+v", b)
 	}
 	b = draftMILBlockers(true, false, true)

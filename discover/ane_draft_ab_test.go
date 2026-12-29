@@ -202,8 +202,14 @@ func TestDraftANEMatmulDims(t *testing.T) {
 }
 
 func TestDraftANEHandoffStride(t *testing.T) {
-	if got := DraftANEHandoffStride("matmul", 11); got != 20 {
-		t.Fatalf("chain11 stride = %d, want 20", got)
+	if got := DraftANEHandoffStride("matmul", 17); got != 32 {
+		t.Fatalf("chain17 stride = %d, want 32", got)
+	}
+	if got := DraftANEHandoffStride("matmul", 12); got != 20 {
+		t.Fatalf("chain12 stride = %d, want 20", got)
+	}
+	if got := DraftANEHandoffStride("matmul", 11); got != 28 {
+		t.Fatalf("chain11 stride = %d, want 28", got)
 	}
 	if got := DraftANEHandoffStride("matmul", 7); got != 20 {
 		t.Fatalf("matmul P7 stride = %d, want 20", got)

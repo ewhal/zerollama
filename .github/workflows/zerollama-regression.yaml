@@ -10,6 +10,8 @@ on:
       - 'openai/**'
       - 'anthropic/**'
       - 'middleware/**'
+      - 'discover/**'
+      - 'cmd/**'
       - 'fleet/**'
       - 'decision/**'
       - 'describe/**'
@@ -48,6 +50,8 @@ on:
       - 'openai/**'
       - 'anthropic/**'
       - 'middleware/**'
+      - 'discover/**'
+      - 'cmd/**'
       - 'fleet/**'
       - 'decision/**'
       - 'describe/**'
@@ -97,7 +101,7 @@ jobs:
         env:
           CGO_ENABLED: '1'
           OLLAMA_NO_CLOUD: 'true'
-        run: go test -count=1 ./server/... ./envconfig/... ./llm/... ./openai/... ./anthropic/... ./middleware/... ./fleet/... ./decision/... ./describe/... ./x/trainingworker/... ./x/runtimeworker/... ./x/trainprio/...
+        run: go test -count=1 ./server/... ./envconfig/... ./llm/... ./openai/... ./anthropic/... ./middleware/... ./discover/... ./cmd/... ./fleet/... ./decision/... ./describe/... ./x/trainingworker/... ./x/runtimeworker/... ./x/trainprio/...
 
       - name: Pin-sync check (LLAMA_CPP_VERSION / Makefile.sync / docs)
         run: ./scripts/check_pin_sync.sh

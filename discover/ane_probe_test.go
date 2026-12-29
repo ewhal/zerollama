@@ -3,6 +3,7 @@ package discover
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -13,6 +14,9 @@ func TestFindANEProbeBinEmptyWhenMissing(t *testing.T) {
 }
 
 func TestANERepoPathDefault(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("ANERepoPath is darwin-only")
+	}
 	t.Setenv("ANE_REPO", "")
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -25,6 +29,9 @@ func TestANERepoPathDefault(t *testing.T) {
 }
 
 func TestANERepoPathEnv(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("ANERepoPath is darwin-only")
+	}
 	t.Setenv("ANE_REPO", "/tmp/custom-ane")
 	if got := ANERepoPath(); got != "/tmp/custom-ane" {
 		t.Fatalf("ANERepoPath() = %q", got)
