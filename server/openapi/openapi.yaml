@@ -2566,6 +2566,41 @@ components:
             training:
               type: object
               additionalProperties: true
+        modality_sidecars:
+          type: array
+          description: >
+            Live snapshots of supervised loopback modality sidecar processes
+            (e.g. whisper-server, qwen3-asr, kokoro, neural-vad). Omitted when
+            no modality sidecars are registered.
+          items:
+            $ref: "#/components/schemas/ModalitySidecarStatus"
+    ModalitySidecarStatus:
+      type: object
+      description: Point-in-time status of one supervised loopback modality sidecar on GET /api/status
+      properties:
+        name:
+          type: string
+        state:
+          type: string
+          enum: [stopped, loading, ready, retired, error]
+        pid:
+          type: integer
+        base_url:
+          type: string
+        generation:
+          type: integer
+        started_at:
+          type: string
+          format: date-time
+        last_used_at:
+          type: string
+          format: date-time
+        idle_seconds:
+          type: number
+        ever_ready:
+          type: boolean
+        last_error:
+          type: string
     PinStatus:
       type: object
       description: One active pin on GET /api/status → inference.pins

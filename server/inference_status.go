@@ -15,8 +15,9 @@ func (s *Server) statusResponse(ctx context.Context) api.StatusResponse {
 			Disabled: disabled,
 			Source:   source,
 		},
-		Inference: s.inferenceStatus(ctx),
-		Slurm:     s.slurmStatus(ctx),
+		Inference:        s.inferenceStatus(ctx),
+		Slurm:            s.slurmStatus(ctx),
+		ModalitySidecars: modalitySidecarStatuses(),
 	}
 }
 

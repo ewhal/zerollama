@@ -1873,6 +1873,23 @@ type StatusResponse struct {
 	Inference InferenceStatus `json:"inference"`
 	// Slurm is set when this process is a Slurm guest or a queue client.
 	Slurm *SlurmStatus `json:"slurm,omitempty"`
+	// ModalitySidecars lists supervised loopback modality sidecars when any are registered.
+	ModalitySidecars []ModalitySidecarStatus `json:"modality_sidecars,omitempty"`
+}
+
+// ModalitySidecarStatus describes one supervised loopback modality sidecar
+// process (e.g. whisper-server, qwen3-asr, kokoro, neural-vad) on GET /api/status.
+type ModalitySidecarStatus struct {
+	Name        string    `json:"name"`
+	State       string    `json:"state"`
+	PID         int       `json:"pid,omitempty"`
+	BaseURL     string    `json:"base_url,omitempty"`
+	Generation  int       `json:"generation"`
+	StartedAt   time.Time `json:"started_at,omitzero"`
+	LastUsedAt  time.Time `json:"last_used_at,omitzero"`
+	IdleSeconds float64   `json:"idle_seconds,omitempty"`
+	EverReady   bool      `json:"ever_ready"`
+	LastError   string    `json:"last_error,omitempty"`
 }
 
 // SlurmStatus is the queue-client / guest snapshot on GET /api/status.
