@@ -71,11 +71,9 @@ ensure_header() {
 ensure_header \
   "${ROOT}/ml/backend/ggml/ggml/src/ggml-version.h" \
   "${ROOT}/ml/backend/ggml/ggml/src/ggml-version.h.in" \
-  "${ROOT}/vendor/llama-cpp-${PIN}/build/ggml/src/ggml-version.h" \
-  "${ROOT}/vendor/llama-cpp-b11351/build/ggml/src/ggml-version.h"
+  "${ROOT}/vendor/llama-cpp-${PIN}/build/ggml/src/ggml-version.h"
 
 ensure_header \
   "${ROOT}/llama/llama.cpp/src/llama-version.h" \
   "${ROOT}/llama/llama.cpp/src/llama-version.h.in" \
-  "${ROOT}/vendor/llama-cpp-${PIN}/build/src/llama-version.h" \
-  "${ROOT}/vendor/llama-cpp-b11351/build/src/llama-version.h"
+  "${ROOT}/vendor/llama-cpp-${PIN}/build/src/llama-version.h"

@@ -6,6 +6,11 @@ on:
     paths:
       - 'server/**'
       - 'envconfig/**'
+      - 'llm/**'
+      - 'openai/**'
+      - 'fleet/**'
+      - 'decision/**'
+      - 'describe/**'
       - 'runtime/**'
       - 'scripts/**'
       - 'gliner/**'
@@ -32,10 +37,16 @@ on:
       - '.github/workflows/zerollama-regression.yaml'
   push:
     branches:
+      - master
       - main
     paths:
       - 'server/**'
       - 'envconfig/**'
+      - 'llm/**'
+      - 'openai/**'
+      - 'fleet/**'
+      - 'decision/**'
+      - 'describe/**'
       - 'runtime/**'
       - 'scripts/**'
       - 'gliner/**'
@@ -76,11 +87,13 @@ jobs:
           cache-dependency-path: go.sum
       - name: Install build deps (embedded training / pyembed)
         run: sudo apt-get update && sudo apt-get install -y python3-dev pkg-config
-      - name: go test (server + envconfig; includes Phase 12 -run Golden)
+      - name: Ensure CGO ggml/llama version headers
+        run: ./scripts/phase/ensure_ggml_version_h.sh
+      - name: go test (core serving + runtime bridges; includes Phase 12 Golden & OpenAPI parity)
         env:
           CGO_ENABLED: '1'
           OLLAMA_NO_CLOUD: 'true'
-        run: go test -count=1 ./server/... ./envconfig/... ./x/trainingworker/... ./x/runtimeworker/... ./x/trainprio/...
+        run: go test -count=1 ./server/... ./envconfig/... ./llm/... ./openai/... ./fleet/... ./decision/... ./describe/... ./x/trainingworker/... ./x/runtimeworker/... ./x/trainprio/...
 
       - name: Phase 16 edge compile marker smoke
         env:
@@ -166,6 +179,8 @@ jobs:
           OLLAMA_TRAINING_PYTHONPATH: ${{ github.workspace }}
           RUN_E2E_TRAINING_EMBED: '1'
         run: go test -count=1 -run TestEmbeddedTrainingHealthReal -v ./x/trainingworker/...
+      - name: Root training Python unit tests (CPU torch)
+        run: ./.venv-training/bin/python -m unittest discover -s tests -p 'test_training_*.py' -v
 
   runtime-pytest:
     runs-on: ubuntu-latest
@@ -225,6 +240,7 @@ jobs:
           cache-dependency-path: go.sum
       - name: doctor + training platform tests
         run: |
+          ./scripts/phase/ensure_ggml_version_h.sh
           source scripts/runtime/mac_cgo_env.sh
           mac_cgo_env
           go test -count=1 ./cmd -run 'Doctor|Sidecar|Serve|Report'
