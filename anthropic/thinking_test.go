@@ -17,6 +17,10 @@ func TestThinkingConversionMetadata(t *testing.T) {
 		{"nil", nil, false},
 		{"invalid", &model.Thinking{Values: []any{"high"}, Default: "missing"}, false},
 	} {
+		// Zerollama maps legacy output_config.effort "xhigh" -> "max" and unknown
+		// non-empty effort values -> true (matching middleware/thinking_test.go),
+		// and lets output_config.effort take precedence over thinking.type=="enabled"
+		// so explicit effort bounds thinking instead of falling back to unbounded true.
 		for _, tt := range []struct {
 			name, fields            string
 			wantGeneric, wantLegacy any
@@ -25,12 +29,13 @@ func TestThinkingConversionMetadata(t *testing.T) {
 			{"empty", `,"output_config":{"effort":""}`, nil, nil},
 			{"supported", `,"output_config":{"effort":"max"}`, "max", "max"},
 			{"unsupported", `,"output_config":{"effort":"low"}`, "low", "low"},
-			{"xhigh", `,"output_config":{"effort":"xhigh"}`, "xhigh", "high"},
-			{"minimal", `,"output_config":{"effort":"minimal"}`, "minimal", nil},
-			{"future", `,"output_config":{"effort":"future"}`, "future", nil},
+			{"xhigh", `,"output_config":{"effort":"xhigh"}`, "xhigh", "max"},
+			{"minimal", `,"output_config":{"effort":"minimal"}`, "minimal", true},
+			{"future", `,"output_config":{"effort":"future"}`, "future", true},
 			{"exact spelling", `,"output_config":{"effort":" HIGH "}`, " HIGH ", "high"},
-			{"adaptive", `,"thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"}`, "xhigh", "high"},
-			{"enabled precedence", `,"thinking":{"type":"enabled"},"output_config":{"effort":"xhigh"}`, true, true},
+			{"adaptive", `,"thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"}`, "xhigh", "max"},
+			{"enabled effort precedence", `,"thinking":{"type":"enabled"},"output_config":{"effort":"xhigh"}`, "xhigh", "max"},
+			{"enabled empty effort", `,"thinking":{"type":"enabled"},"output_config":{"effort":""}`, true, true},
 			{"disabled precedence", `,"thinking":{"type":"disabled"},"output_config":{"effort":"xhigh"}`, false, false},
 		} {
 			t.Run(metadata.name+"/"+tt.name, func(t *testing.T) {

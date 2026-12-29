@@ -438,10 +438,7 @@ func FromMessagesRequest(r MessagesRequest, thinking ...*model.Thinking) (*api.C
 	var think *api.ThinkValue
 	if r.Thinking != nil && strings.EqualFold(r.Thinking.Type, "disabled") {
 		think = &api.ThinkValue{Value: false}
-	} else if r.Thinking != nil && r.Thinking.Type == "enabled" {
-		think = &api.ThinkValue{Value: true}
-	}
-	if think == nil && r.OutputConfig != nil {
+	} else if r.OutputConfig != nil {
 		effort := r.OutputConfig.Effort
 		if len(thinking) > 0 && thinking[0].Valid() {
 			if effort != "" {
@@ -450,6 +447,9 @@ func FromMessagesRequest(r MessagesRequest, thinking ...*model.Thinking) (*api.C
 		} else if t := thinkFromOutputEffort(r.OutputConfig); t != nil {
 			think = t
 		}
+	}
+	if think == nil && r.Thinking != nil && r.Thinking.Type == "enabled" {
+		think = &api.ThinkValue{Value: true}
 	}
 
 	stream := r.Stream

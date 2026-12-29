@@ -246,7 +246,7 @@ print(chat(model='gemma3', messages=[{'role': 'user', 'content': 'Why is the sky
 ZEROLLAMA_GPU_JOBS=false OLLAMA_NOPRUNE=1 ./zerollama serve
 ```
 
-Vendor pin: **`e18d1b21` / b12847** — [runtime/LLAMA_CPP_PIN.md](runtime/LLAMA_CPP_PIN.md). After patch edits: `make -f Makefile.sync clean apply-patches && ./scripts/vendor/sync_vendor_llama.sh`.
+Vendor pin: **`868803eb` / b13665** — [runtime/LLAMA_CPP_PIN.md](runtime/LLAMA_CPP_PIN.md). After patch edits: `make -f Makefile.sync clean apply-patches && ./scripts/vendor/sync_vendor_llama.sh`.
 
 ## Documentation
 
@@ -264,7 +264,7 @@ Vendor pin: **`e18d1b21` / b12847** — [runtime/LLAMA_CPP_PIN.md](runtime/LLAMA
 | Serving ideas (not vendor) | [deepinfer-borrowings.md](docs/upstream/deepinfer-borrowings.md) · [deepinfer-ladder.md](docs/upstream/deepinfer-ladder.md) · [deepgemm-borrowings.md](docs/upstream/deepgemm-borrowings.md) · [vllm-borrowings.md](docs/upstream/vllm-borrowings.md) |
 | Doctor | [model-serving-minefield.md](docs/runbooks/model-serving-minefield.md) · [doctor-model-repair.md](docs/runbooks/doctor-model-repair.md) |
 | Storage / fleet | [remote-model-storage.md](docs/design/surfaces/remote-model-storage.md) · [fleet-management.md](docs/design/training/fleet-management.md) |
-| Pin / gallery stamp | [runtime/LLAMA_CPP_PIN.md](runtime/LLAMA_CPP_PIN.md) (**b12557**) · `version.OllamaCompat` |
+| Pin / gallery stamp | [runtime/LLAMA_CPP_PIN.md](runtime/LLAMA_CPP_PIN.md) (**b13665**) · `version.OllamaCompat` |
 
 ## Agent skills
 
@@ -292,7 +292,7 @@ We reimplement **ideas** in our Go + llama.cpp + runtime shape — we do **not**
 | **[GLiNER.cpp](https://github.com/Knowledgator/GLiNER.cpp)** / **[GLiNER2.5-Decide](https://huggingface.co/fastino/GLiNER2.5-Decide)** | Extract + encoder triage |
 | **[Hermes Agent](https://github.com/NousResearch/hermes-agent)** | Harness that needs a real control plane |
 | **[model-serving-minefield](https://github.com/Blackwellboy/model-serving-minefield)** | Doctor trap map |
-| **[ollama/ollama](https://github.com/ollama/ollama)** / **[llama.cpp](https://github.com/ggml-org/llama.cpp)** | Wire shape + engine (pin **b12557**) |
+| **[ollama/ollama](https://github.com/ollama/ollama)** / **[llama.cpp](https://github.com/ggml-org/llama.cpp)** | Wire shape + engine (pin **b13665**) |
 
 More: [open-source-shoutouts.md](docs/upstream/open-source-shoutouts.md) · [@spaceodili](https://x.com/spaceodili)
 
