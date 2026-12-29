@@ -12,6 +12,9 @@ class _FakeEngine:
         self.config = SimpleNamespace(llama_parallel_slots=4)
         self.calls = []
 
+    def resolve_num_ctx_for_request(self, gguf=None, *, options=None):
+        return None, {}
+
     def generate_batch(self, prompts, n_predict=64, max_admit=4, *, options=None):
         self.calls.append(
             {

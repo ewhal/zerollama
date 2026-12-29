@@ -64,6 +64,7 @@ def test_per_model_factors_differ(monkeypatch, tmp_path):
 
 def test_v1_migration(monkeypatch, tmp_path):
     _reset_autotune(monkeypatch, tmp_path)
+    monkeypatch.setenv("ZEROLLAMA_RUNTIME_VRAM_ESTIMATE_FACTOR_AUTOTUNE", "1")
     monkeypatch.setenv("ZEROLLAMA_RUNTIME_VRAM_AUTOTUNE_PERSIST", "1")
     model = tmp_path / "legacy.gguf"
     model.write_bytes(b"x")
@@ -113,6 +114,8 @@ def test_invalid_persist_file_ignored(monkeypatch, tmp_path):
 
 def test_model_in_persist_catalog(monkeypatch, tmp_path):
     _reset_autotune(monkeypatch, tmp_path)
+    monkeypatch.setenv("ZEROLLAMA_RUNTIME_VRAM_ESTIMATE_FACTOR_AUTOTUNE", "1")
+    monkeypatch.setenv("ZEROLLAMA_RUNTIME_VRAM_AUTOTUNE_PERSIST", "1")
     model = tmp_path / "a.gguf"
     model.write_bytes(b"a")
     other = tmp_path / "b.gguf"
@@ -127,6 +130,8 @@ def test_model_in_persist_catalog(monkeypatch, tmp_path):
 
 def test_persist_catalog(monkeypatch, tmp_path):
     _reset_autotune(monkeypatch, tmp_path)
+    monkeypatch.setenv("ZEROLLAMA_RUNTIME_VRAM_ESTIMATE_FACTOR_AUTOTUNE", "1")
+    monkeypatch.setenv("ZEROLLAMA_RUNTIME_VRAM_AUTOTUNE_PERSIST", "1")
     m_a = tmp_path / "a.gguf"
     m_b = tmp_path / "b.gguf"
     m_a.write_bytes(b"a")
@@ -149,6 +154,8 @@ def test_persist_catalog(monkeypatch, tmp_path):
 
 def test_persist_catalog_truncated(monkeypatch, tmp_path):
     _reset_autotune(monkeypatch, tmp_path)
+    monkeypatch.setenv("ZEROLLAMA_RUNTIME_VRAM_ESTIMATE_FACTOR_AUTOTUNE", "1")
+    monkeypatch.setenv("ZEROLLAMA_RUNTIME_VRAM_AUTOTUNE_PERSIST", "1")
     for i in range(70):
         p = tmp_path / f"m{i}.gguf"
         p.write_bytes(b"x")

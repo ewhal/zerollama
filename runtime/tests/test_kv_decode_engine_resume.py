@@ -379,6 +379,7 @@ def test_kv_resume_health_inactive_without_inprocess():
     eng._inprocess_session_for_health.return_value = None
     eng._subprocess_slots = SubprocessSlotState()
     eng._loaded_vram_num_ctx = None
+    eng._model_hash_for_cache.return_value = None
     eng._prefix_cache_policy.return_value = PrefixCachePolicy(
         kind="standard",
         allow_cache_prompt=True,
@@ -408,6 +409,7 @@ def test_kv_resume_health_shows_owners():
     eng._inprocess_session_for_health.return_value = session
     eng._subprocess_slots = SubprocessSlotState()
     eng._loaded_vram_num_ctx = None
+    eng._model_hash_for_cache.return_value = None
     eng._prefix_cache_policy.return_value = PrefixCachePolicy(
         kind="standard",
         allow_cache_prompt=True,

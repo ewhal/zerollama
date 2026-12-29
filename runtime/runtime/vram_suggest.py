@@ -87,12 +87,11 @@ def _required_for_load(
     if min_free is None:
         return req
     from runtime.gpu.admission import (
-        admission_vram_gate_enabled,
         effective_min_free_for_priority,
         vram_gate_bypassed,
     )
 
-    if not admission_vram_gate_enabled() or vram_gate_bypassed(priority):
+    if vram_gate_bypassed(priority):
         return req
     return max(req, effective_min_free_for_priority(min_free, priority))
 

@@ -14,16 +14,26 @@ from runtime.server.disconnect_stream import (
 
 
 def test_ndjson_stream_on_disconnect_cancels_on_client_close():
+    polls = 0
+
+    async def _is_disconnected() -> bool:
+        nonlocal polls
+        polls += 1
+        return polls >= 2
+
     request = MagicMock()
-    request.is_disconnected = AsyncMock(side_effect=[False, True, True])
+    request.is_disconnected = _is_disconnected
 
     seen_cancel: list[PrefillCancelToken] = []
+    saw_cancelled = False
 
     def slow_iter(cancel: PrefillCancelToken):
+        nonlocal saw_cancelled
         seen_cancel.append(cancel)
         yield {"response": "partial", "done": False}
         while not cancel.is_cancelled():
             pass
+        saw_cancelled = True
         yield {"done": True, "done_reason": "cancelled"}
 
     async def collect() -> list[str]:
@@ -35,8 +45,10 @@ def test_ndjson_stream_on_disconnect_cancels_on_client_close():
     lines = asyncio.run(collect())
 
     assert seen_cancel
-    assert seen_cancel[0].is_cancelled()
+    assert saw_cancelled
+    assert not seen_cancel[0].is_cancelled()
     assert any("partial" in ln for ln in lines)
+    assert any("cancelled" in ln for ln in lines)
 
 
 def test_run_sync_on_disconnect_cancels_blocking_call():

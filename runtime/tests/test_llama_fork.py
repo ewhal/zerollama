@@ -21,7 +21,8 @@ def test_normalize_cache_type_aliases():
     assert normalize_cache_type("qjl1_256") == "qjl1_256"
 
 
-def test_llama_fork_env_override():
+def test_llama_fork_env_override(monkeypatch):
+    monkeypatch.delenv("ZEROLLAMA_LLAMA_FORK", raising=False)
     assert llama_fork_env_override() is None
 
 

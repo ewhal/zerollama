@@ -17,12 +17,14 @@ from runtime.vram_autotune_persist import (
 
 
 def vram_factor_export_enabled() -> bool:
-    """On when probe calibration runs; disable only via VRAM_ESTIMATE_FACTOR_EXPORT=0."""
+    """On when probe calibration runs; explicit 1/0 overrides auto."""
     v = os.environ.get(
         "ZEROLLAMA_RUNTIME_VRAM_ESTIMATE_FACTOR_EXPORT", ""
     ).strip().lower()
     if v in ("0", "false", "no", "off"):
         return False
+    if v in ("1", "true", "yes", "on"):
+        return True
     from runtime.vram_calibration import vram_probe_calibrate_enabled
 
     return vram_probe_calibrate_enabled()

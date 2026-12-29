@@ -7,6 +7,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+pytest.importorskip(
+    "setuptools", reason="setuptools required to run setup.py build_ext"
+)
+
 RUNTIME_DIR = Path(__file__).resolve().parent.parent
 
 

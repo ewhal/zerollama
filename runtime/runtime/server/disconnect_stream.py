@@ -64,18 +64,23 @@ async def _stream_on_disconnect(
     )
     encode = encode or (lambda item: json.dumps(item) + "\n")
 
-    while True:
-        if await request.is_disconnected():
-            cancel.cancel()
-        try:
-            item = await asyncio.wait_for(queue.get(), timeout=0.05)
-        except asyncio.TimeoutError:
-            continue
-        if item is None:
-            break
-        if isinstance(item, Exception):
-            raise item
-        yield encode(item)
+    cancelled = False
+    try:
+        while True:
+            if not cancelled and await request.is_disconnected():
+                cancelled = True
+                cancel.cancel()
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=0.05)
+            except asyncio.TimeoutError:
+                continue
+            if item is None:
+                break
+            if isinstance(item, Exception):
+                raise item
+            yield encode(item)
+    finally:
+        cancel.reset()
 
 
 async def ndjson_stream_on_disconnect(

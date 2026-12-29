@@ -193,18 +193,19 @@ def test_enqueue_vram_precheck_before_queue(engine, tmp_path: Path):
     def track_add(_req):
         order.append("queue")
 
-    with patch("runtime.engine.check_gguf_host_budget", side_effect=track_host):
-        with patch("runtime.engine.check_gguf_vram_budget", side_effect=track_gpu):
-            with patch.object(engine, "_check_admit_policy", return_value="normal"):
-                with patch.object(
-                    engine.loop,
-                    "tick",
-                    return_value=[MagicMock(request_id="admitted")],
-                ):
+    with patch("runtime.engine.gpu_vram_check_enabled", return_value=True):
+        with patch("runtime.engine.check_gguf_host_budget", side_effect=track_host):
+            with patch("runtime.engine.check_gguf_vram_budget", side_effect=track_gpu):
+                with patch.object(engine, "_check_admit_policy", return_value="normal"):
                     with patch.object(
-                        engine.scheduler, "add_request", side_effect=track_add
+                        engine.loop,
+                        "tick",
+                        return_value=[MagicMock(request_id="admitted")],
                     ):
-                        engine._admit_one("hi", 8, gguf=gguf)
+                        with patch.object(
+                            engine.scheduler, "add_request", side_effect=track_add
+                        ):
+                            engine._admit_one("hi", 8, gguf=gguf)
     assert order == ["host", "gpu", "queue"]
 
 

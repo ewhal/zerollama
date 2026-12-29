@@ -62,26 +62,20 @@ def _reset_native_page_bind():
         yield
 
 
-_VRAM_YAML_ENV_KEYS = (
-    "ZEROLLAMA_RUNTIME_TRAINING_VRAM_RESERVE",
-    "ZEROLLAMA_RUNTIME_VRAM_MIN_FREE",
-    "ZEROLLAMA_RUNTIME_VRAM_ESTIMATE_FACTOR_AUTOTUNE",
-    "ZEROLLAMA_RUNTIME_VRAM_PROBE_CALIBRATE",
-    "ZEROLLAMA_RUNTIME_VRAM_CLAMP_NUM_CTX",
-)
-
-
 @pytest.fixture(autouse=True)
 def _reset_vram_yaml_defaults():
     """Restore vram_yaml_defaults module state between tests.
 
     WHY: apply_vram_defaults_from_config sets _APPLIED/_APPLY_RESULT globals and may
-    write several ZEROLLAMA_RUNTIME_VRAM_* env vars that leak into tests which
-    rely on their default values (e.g. min_free=1GiB, training_reserve=2GiB).
+    write any env var from _VRAM_ENV_MAP / _SERVE_ENV_MAP (e.g. min_free,
+    training_reserve, ZEROLLAMA_LLAMA_FORK) that leaks into later tests relying on
+    default values.
     """
     import os
+    from runtime.vram_yaml_defaults import _SERVE_ENV_MAP, _VRAM_ENV_MAP
 
-    saved = {k: os.environ.get(k) for k in _VRAM_YAML_ENV_KEYS}
+    env_keys = tuple(env_key for _, env_key in (_VRAM_ENV_MAP + _SERVE_ENV_MAP))
+    saved = {k: os.environ.get(k) for k in env_keys}
     yield
     try:
         import runtime.vram_yaml_defaults as mod

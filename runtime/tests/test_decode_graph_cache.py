@@ -21,7 +21,11 @@ def test_decode_graph_cache_invalidate_changes_key():
     assert cache.lookup_key(3) != key_before
 
 
-def test_decode_graph_cache_health():
+def test_decode_graph_cache_health(monkeypatch, tmp_path):
+    fake_cpp = tmp_path / "llama.cpp"
+    fake_cpp.mkdir()
+    (fake_cpp / "CMakeLists.txt").write_text("project(llama)\n", encoding="utf-8")
+    monkeypatch.setenv("LLAMA_CPP_ROOT", str(fake_cpp))
     reset_decode_graph_epochs()
     h = decode_graph_cache().health()
     assert h["stub"] is True
