@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -18,10 +17,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
-	"time"
 
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/server/modality/loopbackproc"
 )
 
 // ErrUnavailable means the process could not start.
@@ -53,24 +51,16 @@ const DefaultVoice = "af_heart"
 
 // Server is one python3 -m runtime.tts.kokoro_serve process.
 type Server struct {
-	mu           sync.Mutex
-	cmd          *exec.Cmd
-	baseURL      string
+	proc         *loopbackproc.Process
 	client       *http.Client
-	health       *http.Client
-	ready        chan struct{}
-	done         chan struct{}
-	startErr     error
-	retired      bool
-	gen          int
-	errMu        sync.Mutex
-	errBuf       bytes.Buffer
 	model        string
 	voices       string
 	defaultVoice string
 	python       string
 	pyPath       string
 }
+
+var kokoroServeMarker = filepath.Join("runtime", "runtime", "tts", "kokoro_serve.py")
 
 // Shared keeps one process for a model+voices pair.
 type Shared struct {
@@ -334,8 +324,12 @@ func StartServer(ctx context.Context, modelPath, voicesPath, defaultVoice string
 		dv = DefaultVoice
 	}
 	s := &Server{
+		proc: loopbackproc.New(loopbackproc.Config{
+			Name:           "kokoro",
+			HealthTimeout:  envconfig.ModalityKokoroTimeout(),
+			DetachStartCtx: true,
+		}),
 		client:       &http.Client{}, // request context bounds speak
-		health:       &http.Client{Timeout: 200 * time.Millisecond},
 		model:        modelPath,
 		voices:       voicesPath,
 		defaultVoice: dv,
@@ -349,243 +343,27 @@ func StartServer(ctx context.Context, modelPath, voicesPath, defaultVoice string
 }
 
 func lookPython() (string, error) {
-	if root := findRepoRoot(); root != "" {
-		for _, rel := range []string{
-			filepath.Join("runtime", ".venv", "bin", "python3"),
-			filepath.Join("runtime", ".venv", "bin", "python"),
-		} {
-			p := filepath.Join(root, rel)
-			if st, err := os.Stat(p); err == nil && !st.IsDir() {
-				return p, nil
-			}
-		}
-	}
-	for _, name := range []string{"python3", "python"} {
-		if p, err := exec.LookPath(name); err == nil {
-			return p, nil
-		}
-	}
-	return "", fmt.Errorf("python3 not found on PATH")
+	return loopbackproc.LookRuntimePython(kokoroServeMarker)
 }
 
 func runtimePythonPath() string {
-	if root := findRepoRoot(); root != "" {
-		p := filepath.Join(root, "runtime")
-		if _, err := os.Stat(filepath.Join(p, "runtime", "tts", "kokoro_serve.py")); err == nil {
-			return p
-		}
-	}
-	return ""
-}
-
-func findRepoRoot() string {
-	for _, key := range []string{"ZEROLLAMA_REPO", "OLLAMA_TRAINING_PYTHONPATH"} {
-		root := strings.TrimSpace(envconfig.Var(key))
-		if root != "" && isRepoRoot(root) {
-			return root
-		}
-	}
-	if exe, err := os.Executable(); err == nil {
-		dir := filepath.Dir(exe)
-		if isRepoRoot(dir) {
-			return dir
-		}
-		for _, rel := range []string{"..", "../..", "../../..", "../../../.."} {
-			cand := filepath.Clean(filepath.Join(dir, rel))
-			if isRepoRoot(cand) {
-				return cand
-			}
-		}
-	}
-	if wd, err := os.Getwd(); err == nil {
-		for dir := wd; ; dir = filepath.Dir(dir) {
-			if isRepoRoot(dir) {
-				return dir
-			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-		}
-	}
-	return ""
-}
-
-func isRepoRoot(dir string) bool {
-	_, err := os.Stat(filepath.Join(dir, "runtime", "runtime", "tts", "kokoro_serve.py"))
-	return err == nil
+	return loopbackproc.RuntimePythonPath(kokoroServeMarker)
 }
 
 func (s *Server) spawn() error {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return err
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-
-	cmd := exec.Command(s.python, "-m", "runtime.tts.kokoro_serve",
-		"--model", s.model,
-		"--voices", s.voices,
-		"--host", "127.0.0.1",
-		"--port", strconv.Itoa(port),
-		"--default-voice", s.defaultVoice,
-	)
-	env := filterEnv(os.Environ(), "PYTHONPATH", "CUDA_VISIBLE_DEVICES")
-	env = append(env, "PYTHONPATH="+s.pyPath, "CUDA_VISIBLE_DEVICES=")
-	cmd.Env = env
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return err
-	}
-	cmd.Stdout = io.Discard
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	ready := make(chan struct{})
-	done := make(chan struct{})
-	s.mu.Lock()
-	s.gen++
-	gen := s.gen
-	s.cmd = cmd
-	s.baseURL = fmt.Sprintf("http://127.0.0.1:%d", port)
-	s.ready = ready
-	s.done = done
-	s.startErr = nil
-	s.errMu.Lock()
-	s.errBuf.Reset()
-	s.errMu.Unlock()
-	s.mu.Unlock()
-	go io.Copy(&limitWriter{dst: &s.errBuf, mu: &s.errMu, max: 4096}, stderr)
-	go s.waitReady(ready, gen)
-	go s.watchExit(cmd, ready, done, gen)
-	return nil
-}
-
-func filterEnv(env []string, drop ...string) []string {
-	skip := map[string]struct{}{}
-	for _, k := range drop {
-		skip[k] = struct{}{}
-	}
-	out := make([]string, 0, len(env))
-	for _, e := range env {
-		key, _, ok := strings.Cut(e, "=")
-		if ok {
-			if _, d := skip[key]; d {
-				continue
-			}
-		}
-		out = append(out, e)
-	}
-	return out
-}
-
-func (s *Server) watchExit(cmd *exec.Cmd, ready, done chan struct{}, gen int) {
-	err := cmd.Wait()
-	s.mu.Lock()
-	if s.gen == gen {
-		if s.cmd == cmd {
-			s.cmd = nil
-		}
-		select {
-		case <-ready:
-			if s.startErr == nil && !s.retired {
-				s.startErr = fmt.Errorf("kokoro exited: %v", err)
-			}
-		default:
-			if s.startErr == nil {
-				s.startErr = fmt.Errorf("kokoro exited before ready: %v: %s", err, s.stderr())
-			}
-			close(ready)
-		}
-	}
-	s.mu.Unlock()
-	close(done)
-}
-
-func (s *Server) waitReady(ready chan struct{}, gen int) {
-	defer func() {
-		s.mu.Lock()
-		if s.gen != gen {
-			s.mu.Unlock()
-			return
-		}
-		select {
-		case <-ready:
-		default:
-			close(ready)
-		}
-		failed := s.startErr != nil
-		cmd := s.cmd
-		s.mu.Unlock()
-		if failed && cmd != nil && cmd.Process != nil {
-			_ = cmd.Process.Signal(syscall.SIGTERM)
-		}
-	}()
-	deadline := time.Now().Add(envconfig.ModalityKokoroTimeout())
-	for {
-		s.mu.Lock()
-		if s.gen != gen {
-			s.mu.Unlock()
-			return
-		}
-		base := s.baseURL
-		client := s.health
-		s.mu.Unlock()
-		if time.Now().After(deadline) {
-			s.failStart(ready, gen, fmt.Errorf("kokoro health timed out: %s", s.stderr()))
-			return
-		}
-		reqCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+"/health", nil)
-		if err != nil {
-			cancel()
-			s.failStart(ready, gen, err)
-			return
-		}
-		res, err := client.Do(req)
-		cancel()
-		if err == nil {
-			body, _ := io.ReadAll(io.LimitReader(res.Body, 256))
-			_ = res.Body.Close()
-			if res.StatusCode == http.StatusOK && healthOK(body) {
-				s.mu.Lock()
-				if s.gen == gen {
-					select {
-					case <-ready:
-					default:
-						close(ready)
-					}
-				}
-				s.mu.Unlock()
-				return
-			}
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-}
-
-func (s *Server) failStart(ready chan struct{}, gen int, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.gen != gen {
-		return
-	}
-	if s.startErr == nil {
-		s.startErr = err
-	}
-	select {
-	case <-ready:
-	default:
-		close(ready)
-	}
-}
-
-func healthOK(body []byte) bool {
-	var parsed struct {
-		Status string `json:"status"`
-	}
-	return json.Unmarshal(body, &parsed) == nil && parsed.Status == "ok"
+	return s.proc.Start(context.Background(), func(port int) (*exec.Cmd, error) {
+		cmd := exec.Command(s.python, "-m", "runtime.tts.kokoro_serve",
+			"--model", s.model,
+			"--voices", s.voices,
+			"--host", "127.0.0.1",
+			"--port", strconv.Itoa(port),
+			"--default-voice", s.defaultVoice,
+		)
+		env := loopbackproc.FilterEnv(os.Environ(), "PYTHONPATH", "CUDA_VISIBLE_DEVICES")
+		env = append(env, "PYTHONPATH="+s.pyPath, "CUDA_VISIBLE_DEVICES=")
+		cmd.Env = env
+		return cmd, nil
+	})
 }
 
 // Wait blocks until ready or start failed.
@@ -593,26 +371,17 @@ func (s *Server) Wait(ctx context.Context) error {
 	if s == nil {
 		return ErrUnavailable
 	}
-	s.mu.Lock()
-	ready := s.ready
-	s.mu.Unlock()
-	if ready == nil {
-		return ErrUnavailable
-	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-ready:
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.retired {
-			return ErrUnavailable
-		}
-		if s.startErr != nil {
-			return fmt.Errorf("%w: %v", ErrUnavailable, s.startErr)
-		}
+	err := s.proc.Wait(ctx)
+	if err == nil {
 		return nil
 	}
+	if errors.Is(err, loopbackproc.ErrNotRunning) || errors.Is(err, loopbackproc.ErrRetired) {
+		return ErrUnavailable
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return fmt.Errorf("%w: %v", ErrUnavailable, err)
 }
 
 // Ready is true when /health answered and the process is up.
@@ -620,20 +389,7 @@ func (s *Server) Ready() bool {
 	if s == nil {
 		return false
 	}
-	s.mu.Lock()
-	ready := s.ready
-	s.mu.Unlock()
-	if ready == nil {
-		return false
-	}
-	select {
-	case <-ready:
-	default:
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.startErr == nil && !s.retired && s.cmd != nil
+	return s.proc.Ready()
 }
 
 // Loading is true while the child is still starting.
@@ -641,21 +397,7 @@ func (s *Server) Loading() bool {
 	if s == nil {
 		return false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.retired || s.cmd == nil {
-		return false
-	}
-	ready := s.ready
-	if ready == nil {
-		return true
-	}
-	select {
-	case <-ready:
-		return false
-	default:
-		return true
-	}
+	return s.proc.Loading()
 }
 
 // CloseShared stops the shared process. Tests use it so the next speak starts clean.
@@ -687,11 +429,8 @@ func (s *Server) Speak(ctx context.Context, text, voice, lang, phonemes, emotion
 	if err := s.Wait(ctx); err != nil {
 		return nil, 0, err
 	}
-	s.mu.Lock()
-	base := s.baseURL
+	base, alive, _ := s.proc.Snapshot()
 	client := s.client
-	alive := s.cmd != nil && !s.retired
-	s.mu.Unlock()
 	if !alive {
 		return nil, 0, errors.New("kokoro is not running")
 	}
@@ -754,11 +493,8 @@ func (s *Server) SpeakStream(ctx context.Context, text, voice, lang, phonemes, e
 	if err := s.Wait(ctx); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	base := s.baseURL
+	base, alive, _ := s.proc.Snapshot()
 	client := s.client
-	alive := s.cmd != nil && !s.retired
-	s.mu.Unlock()
 	if !alive {
 		return errors.New("kokoro is not running")
 	}
@@ -830,38 +566,7 @@ func (s *Server) Close() {
 	if s == nil {
 		return
 	}
-	s.mu.Lock()
-	s.retired = true
-	if s.startErr == nil {
-		s.startErr = fmt.Errorf("kokoro closed")
-	}
-	ready := s.ready
-	if ready != nil {
-		select {
-		case <-ready:
-		default:
-			close(ready)
-		}
-	}
-	cmd := s.cmd
-	done := s.done
-	s.cmd = nil
-	s.mu.Unlock()
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-	_ = cmd.Process.Signal(syscall.SIGTERM)
-	if done != nil {
-		select {
-		case <-done:
-			return
-		case <-time.After(2 * time.Second):
-		}
-	}
-	_ = cmd.Process.Kill()
-	if done != nil {
-		<-done
-	}
+	s.proc.Close()
 }
 
 func speakPayload(text, voice, lang, phonemes, emotion string, speed float64, stream bool) map[string]any {
@@ -896,26 +601,5 @@ func httpStatusError(status int, body []byte) error {
 }
 
 func (s *Server) stderr() string {
-	s.errMu.Lock()
-	defer s.errMu.Unlock()
-	return strings.TrimSpace(s.errBuf.String())
-}
-
-type limitWriter struct {
-	dst *bytes.Buffer
-	mu  *sync.Mutex
-	max int
-}
-
-func (w *limitWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.dst.Len() >= w.max {
-		return len(p), nil
-	}
-	remain := w.max - w.dst.Len()
-	if len(p) > remain {
-		p = p[:remain]
-	}
-	return w.dst.Write(p)
+	return s.proc.Stderr()
 }

@@ -87,7 +87,7 @@ if __name__ == "__main__":
 	if err := proc.Wait(ctx); err != nil {
 		t.Fatalf("wait: %v stderr=%s", err, proc.stderr())
 	}
-	port := strings.TrimPrefix(proc.baseURL, "http://127.0.0.1:")
+	port := strings.TrimPrefix(proc.proc.BaseURL(), "http://127.0.0.1:")
 	if p, _ := strconv.Atoi(port); p == 11434 || p == 8081 || p == 8080 {
 		t.Fatalf("production port %d", p)
 	}

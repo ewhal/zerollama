@@ -257,9 +257,7 @@ func TestSharedRestartsAfterCrash(t *testing.T) {
 	s.mu.Lock()
 	proc := s.proc
 	s.mu.Unlock()
-	proc.mu.Lock()
-	cmd := proc.cmd
-	proc.mu.Unlock()
+	cmd, _ := proc.proc.Cmd()
 	if cmd == nil || cmd.Process == nil {
 		t.Fatal("no process")
 	}

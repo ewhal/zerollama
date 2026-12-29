@@ -108,17 +108,17 @@ Research-track Apple items live in [../RESEARCH_ROADMAP.md#apple-silicon--metal-
 
 Structural cleanup from a first-party scan on 9 Nov 2026 (vendored llama.cpp, ggml, and xgrammar left out). These items remove a second copy or pull a self-contained chunk out of a file that has grown past the serving path. They do not change admission, scheduling, or the HTTP wire.
 
-**Suggested order:** **R2 → R3 → R4 → R5 → R6 → R7**. **R8–R10** wait until someone is already editing that file.
+**Suggested order:** **R1–R7 done**. **R8–R10** wait until someone is already editing that file.
 
 | ID | Status | Open work |
 |----|--------|-----------|
 | **R1** | **Done** | `server/zzauditvp` is deleted. It was a byte-identical copy of `server/voicepipe` and nothing imported it. The six failing duplex tests stay in `server/voicepipe` ([media.md](media.md#speech-transcription-and-realtime-voice), **A1**). |
-| **R2** | **Open** | One digest scan. `blobNamesInManifest` (`server/remotestore/invariants.go`) and `extractDigestsFromJSON` (`server/remotestore/storaged/ops.go`) walk `sha256:` and `sha256-` the same way. Garbage collection and fetch call one function. |
-| **R3** | **Open** | Pull health out of `runtime/runtime/engine.py` (3,800 lines). `_health_body` and the `_kv_*_health` helpers are about 1,200 lines of snapshot building inside the load and decode class. |
-| **R4** | **Open** | Share the batch preamble in `engine.py`. `generate_batch` (197 lines) and `stream_generate_batch` (212 lines) both import the same invariants and both take the same serial fallback before admit. |
-| **R5** | **Open** | Move `ChatHandler` (829 lines) and `GenerateHandler` (789 lines) out of `server/routes.go` (4,959 lines). Each handler gets its own file. `routes.go` keeps `Serve` and the route table. The two handlers stay separate: tools, thinking, and images already diverged. |
-| **R6** | **Open** | Split `llm/llama_server.go` (4,251 lines, 136 functions). Process launch (`startLlamaServer`, `Load`, the VRAM estimate) and the HTTP methods (`Completion` is 298 lines, then `Chat`, speak, transcribe) become two files. |
-| **R7** | **Open** | One loopback process shell under `server/modality`. `whispercli`, `qwen3asr`, `kokoro`, and `neuralvad` each bind a port, start a command, capture stderr, and `waitReady`. The HTTP API stays per modality. |
+| **R2** | **Done** | One digest scan: `remotestore.ExtractDigests` (`server/remotestore/invariants.go`) is shared by `ManifestReferencedDigests` and `storaged` (`ops.go`, `replicate.go`); duplicate `extractDigestsFromJSON` removed. |
+| **R3** | **Done** | Health and KV diagnostic snapshot builders pulled out of `runtime/runtime/engine.py` into `EngineHealthMixin` (`runtime/runtime/engine_health.py`). |
+| **R4** | **Done** | Shared `_prepare_batch_admission` preamble in `runtime/runtime/engine.py` used by both `generate_batch` and `stream_generate_batch`. |
+| **R5** | **Done** | `GenerateHandler` (`server/routes_generate.go`) and `ChatHandler` (`server/routes_chat.go`) moved out of `server/routes.go`; `routes.go` keeps `Serve` and the route table. |
+| **R6** | **Done** | `llm/llama_server.go` split: process launch / lifecycle / VRAM estimation stay in `llm/llama_server.go`, while HTTP inference / prompt / audio / embedding / tokenize methods live in `llm/llama_server_http.go`. |
+| **R7** | **Done** | Shared loopback process shell `server/modality/loopbackproc` replaces duplicated supervision in `whispercli`, `qwen3asr`, `kokoro`, and `neuralvad` (also fixing short-write stderr pipe stalls in `kokoro` and `neuralvad`). |
 
 ### Later, while already in the file
 

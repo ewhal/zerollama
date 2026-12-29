@@ -1,7 +1,6 @@
 package qwen3asr
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,9 +11,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
+
+	"github.com/ollama/ollama/server/modality/loopbackproc"
 )
 
 func TestPostTranscribeSendsLanguage(t *testing.T) {
@@ -96,9 +96,7 @@ func TestParseHealthBusy(t *testing.T) {
 }
 
 func TestLimitWriterKeepsCopyAlive(t *testing.T) {
-	var buf bytes.Buffer
-	var mu sync.Mutex
-	w := &limitWriter{dst: &buf, mu: &mu, max: 4}
+	w := loopbackproc.NewLimitWriter(4)
 	n, err := io.Copy(w, strings.NewReader(strings.Repeat("abcdefghij", 20)))
 	if err != nil {
 		t.Fatal(err)
@@ -106,8 +104,8 @@ func TestLimitWriterKeepsCopyAlive(t *testing.T) {
 	if n != 200 {
 		t.Fatalf("copied %d", n)
 	}
-	if buf.String() != "abcd" {
-		t.Fatalf("kept %q", buf.String())
+	if got := w.String(); got != "abcd" {
+		t.Fatalf("kept %q", got)
 	}
 }
 
@@ -213,7 +211,7 @@ if __name__ == "__main__":
 	if err := proc.Wait(ctx); err != nil {
 		t.Fatalf("wait: %v stderr=%s", err, proc.stderr())
 	}
-	port := strings.TrimPrefix(proc.baseURL, "http://127.0.0.1:")
+	port := strings.TrimPrefix(proc.proc.BaseURL(), "http://127.0.0.1:")
 	if p, _ := strconv.Atoi(port); p == 11434 || p == 8081 || p == 8080 {
 		t.Fatalf("production port %d", p)
 	}

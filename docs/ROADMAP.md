@@ -32,7 +32,7 @@ This file is the **executive roadmap**: a short view of what matters next.
 - **Surfaces:** **LAYA4** and **AR10** stay parked until the active surfaces justify more investment.
 - **Integrations:** LM Studio fixture cache and MLX compatibility matrix stay later-tier.
 - **Media:** long-tail runner/value expansion and deeper native acceleration stay behind the near-term product backlog. **H1** Haru native duplex is a design note only ([haru-duplex.md](design/media/haru-duplex.md)); no bridge until a lab listen shows overlap. Cascade duplex is unchanged.
-- **Code structure:** collapse the duplicated digest scan and split the oversized serving files (**R2 → R7**). **R1** (the unused `zzauditvp` voice clone) is done. Details: [core-serving.md](roadmaps/core-serving.md#code-structure).
+- **Code structure:** **R1–R7** are done (shared digest scan, `engine_health.py` + shared batch preamble, `routes_generate.go`/`routes_chat.go`, `llama_server_http.go`, and `server/modality/loopbackproc`). **R8–R10** remain opportunistic. Details: [core-serving.md](roadmaps/core-serving.md#code-structure).
 
 ## Track roadmaps
 

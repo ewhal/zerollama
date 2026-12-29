@@ -277,10 +277,7 @@ HTTPServer(("127.0.0.1", port), H).serve_forever()
 	if err != nil || first != "c1" {
 		t.Fatalf("first=%q err=%v", first, err)
 	}
-	proc.mu.Lock()
-	cmd := proc.cmd
-	done := proc.done
-	proc.mu.Unlock()
+	cmd, done := proc.proc.Cmd()
 	if cmd == nil || cmd.Process == nil {
 		t.Fatal("missing process")
 	}
@@ -402,9 +399,9 @@ HTTPServer(("127.0.0.1", port), H).serve_forever()
 			t.Fatalf("bound production port %d", port)
 		}
 	}
-	host, p, err := net.SplitHostPort(strings.TrimPrefix(proc.baseURL, "http://"))
+	host, p, err := net.SplitHostPort(strings.TrimPrefix(proc.proc.BaseURL(), "http://"))
 	if err != nil || host != "127.0.0.1" {
-		t.Fatalf("baseURL %s", proc.baseURL)
+		t.Fatalf("baseURL %s", proc.proc.BaseURL())
 	}
 	if p != strconv.Itoa(port) {
 		t.Fatalf("port file %d url %s", port, p)
