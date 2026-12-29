@@ -2051,6 +2051,9 @@ func generate(cmd *cobra.Command, opts runOptions) error {
 
 func RunServer(cmd *cobra.Command, _ []string) error {
 	proctitle.Set(proctitle.Serve)
+	if _, _, err := applyServeProfile(cmd); err != nil {
+		return err
+	}
 	if err := initializeKeypair(); err != nil {
 		return err
 	}
@@ -2517,6 +2520,7 @@ func NewCLI() *cobra.Command {
 	serveCmd.Flags().Bool("llama-cpp-backend", false, "Route eligible GGUF text inference through pinned llama.cpp (Python runtime) instead of the ggml runner")
 	serveCmd.Flags().Bool("llama-server-backend", false, "Route eligible GGUF inference through Go → llama-server (upstream shape) instead of the ggml runner")
 	serveCmd.Flags().Bool("edge", false, "Phase 16 upstream-shaped edge: Go → llama-server for GGUF, Python runtime chat off")
+	registerServeProfileFlag(serveCmd)
 
 	pullCmd := &cobra.Command{
 		Use:     "pull MODEL",
