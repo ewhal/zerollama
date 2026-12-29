@@ -1145,63 +1145,35 @@ def process_training_request(request: Dict[str, Any]) -> Dict[str, Any]:
             # Train
             train_result = trainer.train()
 
-            STATE.send_progress(90.0, "Saving model...")
+            from training_save import save_and_export_sft
 
-            # Save the LoRA adapter
-            adapter_path = os.path.join(output_dir, "lora_adapter")
-            STATE.model.save_pretrained(adapter_path)
-            STATE.tokenizer.save_pretrained(adapter_path)
+            def _unload_for_export() -> None:
+                # Drop PEFT/base from GPU after merge so convert_hf_to_gguf
+                # does not compete with resident training weights.
+                STATE.unload_model(reason="export_unload")
 
-            result = {
-                "status": "ok",
-                "output_dir": output_dir,
-                "adapter_path": adapter_path,
-                "train_loss": train_result.training_loss,
-                "train_samples": len(training_data),
-                "format": fmt_mode,
-                "max_length": max_length,
-                "packing": packing,
-                "padding_free": padding_free,
-                "padding_free_flash_attn": flash_kw,
-                "attn_implementation": attn_impl or "default",
-                "collate": collate_mode,
-                # Applied whenever we can split prompt/response (not modelfile).
-                "completion_only_loss": bool(
-                    completion_only and fmt_mode != "modelfile"
-                ),
-                "gradient_checkpointing": grad_ckpt,
-                "optim": optim_name,
-                "gradient_accumulation_steps": gas,
-            }
-
-            # T7: optional register (ADAPTER Modelfile / create) + GGUF export
-            if request.get("register_model") or request.get("export_gguf"):
-                try:
-                    from training_export import run_export
-
-                    def _unload_for_export() -> None:
-                        # Drop PEFT/base from GPU after merge so convert_hf_to_gguf
-                        # does not compete with resident training weights.
-                        STATE.unload_model(reason="export_unload")
-
-                    export_info = run_export(
-                        request=request,
-                        model=STATE.model,
-                        tokenizer=STATE.tokenizer,
-                        model_name=model_name,
-                        output_dir=output_dir,
-                        adapter_path=adapter_path,
-                        progress=STATE.send_progress,
-                        unload_fn=_unload_for_export,
-                    )
-                    if export_info:
-                        result["export"] = export_info
-                except Exception as exp_err:
-                    traceback.print_exc()
-                    result["export"] = {"status": "error", "error": str(exp_err)}
-
-            STATE.send_progress(100.0, "Training complete")
-            return result
+            return save_and_export_sft(
+                request=request,
+                model=STATE.model,
+                tokenizer=STATE.tokenizer,
+                model_name=model_name,
+                output_dir=output_dir,
+                train_loss=train_result.training_loss,
+                train_samples=len(training_data),
+                fmt_mode=fmt_mode,
+                max_length=max_length,
+                packing=packing,
+                padding_free=padding_free,
+                padding_free_flash_attn=flash_kw,
+                attn_implementation=attn_impl,
+                collate_mode=collate_mode,
+                completion_only=completion_only,
+                gradient_checkpointing=grad_ckpt,
+                optim_name=optim_name,
+                gradient_accumulation_steps=gas,
+                progress=STATE.send_progress,
+                unload_fn=_unload_for_export,
+            )
 
         except Exception as e:
             traceback.print_exc()

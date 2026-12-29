@@ -124,7 +124,7 @@ Structural cleanup from a first-party scan on 9 Nov 2026 (vendored llama.cpp, gg
 
 | ID | Status | Open work |
 |----|--------|-----------|
-| **R8** | **Later** | `training.py` `process_training_request` is about 430 lines of dataset, collator, train, and save. The save tail can leave the request parser. See [training-and-scheduling.md](training-and-scheduling.md). |
+| **R8** | **Done** | Extracted post-train adapter save / SFT result assembly / optional T7 export tail out of `training.py` `process_training_request` into `training_save.py` (+ unit tests in `tests/test_training_save.py`). See [training-and-scheduling.md](training-and-scheduling.md). |
 | **R9** | **Later** | `openai.FromChatRequestWithContext` is 384 lines of one conversion. Split it into messages, tools, and reasoning when the next OpenAI field lands. |
 | **R10** | **Later** | `envconfig/config.go` is 185 getters. Group runtime, training, and Slurm only while editing that file. |
 
