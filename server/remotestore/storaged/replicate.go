@@ -164,7 +164,7 @@ func (s *Server) replicateManifestWithBlobs(ctx context.Context, peer, rel strin
 	if err != nil {
 		return err
 	}
-	for _, dig := range extractDigestsFromJSON(string(data)) {
+	for _, dig := range remotestore.ExtractDigests(string(data)) {
 		bp, err := s.blobPath(dig)
 		if err != nil {
 			continue
@@ -280,7 +280,7 @@ func (s *Server) Reconcile(ctx context.Context) error {
 		if err != nil {
 			continue
 		}
-		for _, dig := range extractDigestsFromJSON(string(b)) {
+		for _, dig := range remotestore.ExtractDigests(string(b)) {
 			path, err := s.blobPath(dig)
 			if err != nil {
 				continue

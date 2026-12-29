@@ -552,7 +552,7 @@ func (s *Server) findOrphanBlobs() ([]string, error) {
 		if err != nil {
 			continue
 		}
-		for _, dig := range extractDigestsFromJSON(string(b)) {
+		for _, dig := range remotestore.ExtractDigests(string(b)) {
 			refs[dig] = struct{}{}
 		}
 	}
@@ -564,41 +564,6 @@ func (s *Server) findOrphanBlobs() ([]string, error) {
 	}
 	sort.Strings(orphans)
 	return orphans, nil
-}
-
-func extractDigestsFromJSON(s string) []string {
-	var out []string
-	seen := map[string]struct{}{}
-	for _, needle := range []string{"sha256:", "sha256-"} {
-		rest := s
-		for {
-			i := strings.Index(rest, needle)
-			if i < 0 {
-				break
-			}
-			rest = rest[i:]
-			if len(rest) < 7+64 {
-				break
-			}
-			d := rest[:7+64]
-			ok := true
-			for _, c := range d[7:] {
-				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				norm := "sha256-" + strings.ToLower(d[7:])
-				if _, exists := seen[norm]; !exists {
-					seen[norm] = struct{}{}
-					out = append(out, norm)
-				}
-			}
-			rest = rest[7:]
-		}
-	}
-	return out
 }
 
 func hashFileHex(path string) (string, error) {

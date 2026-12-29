@@ -164,7 +164,7 @@ func TestGCDryRunAndApply(t *testing.T) {
 }
 
 func TestExtractDigestsHyphenForm(t *testing.T) {
-	got := extractDigestsFromJSON(`{"digest":"sha256-` + strings.Repeat("ab", 32) + `"}`)
+	got := remotestore.ExtractDigests(`{"digest":"sha256-` + strings.Repeat("ab", 32) + `"}`)
 	if len(got) != 1 || got[0] != "sha256-"+strings.Repeat("ab", 32) {
 		t.Fatalf("%v", got)
 	}

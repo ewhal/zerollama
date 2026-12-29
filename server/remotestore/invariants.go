@@ -191,7 +191,7 @@ func ManifestReferencedDigests(modelsDir string) map[string]struct{} {
 		if err != nil {
 			return nil
 		}
-		for _, name := range blobNamesInManifest(string(b)) {
+		for _, name := range ExtractDigests(string(b)) {
 			out[name] = struct{}{}
 		}
 		return nil
@@ -199,7 +199,9 @@ func ManifestReferencedDigests(modelsDir string) map[string]struct{} {
 	return out
 }
 
-func blobNamesInManifest(s string) []string {
+// ExtractDigests returns deduplicated "sha256-<64 lowercase hex>" blob
+// filenames referenced as sha256:<hex> or sha256-<hex> in manifest or JSON text.
+func ExtractDigests(s string) []string {
 	var out []string
 	seen := map[string]struct{}{}
 	for _, needle := range []string{"sha256:", "sha256-"} {
