@@ -13,6 +13,7 @@ import (
 
 const (
 	SourceEnv     = "env"
+	SourceYAML    = "yaml"
 	SourceDefault = "default"
 
 	SeverityError   = "error"
@@ -22,7 +23,7 @@ const (
 )
 
 // EffectiveEntry describes one resolved configuration variable along with its
-// provenance ("env" or "default") and human-readable description.
+// provenance ("env", "yaml", or "default") and human-readable description.
 type EffectiveEntry struct {
 	Name        string `json:"name"`
 	Value       string `json:"value"`
@@ -74,23 +75,37 @@ func formatEffectiveValue(v any) string {
 }
 
 func envSourceForKey(name string) string {
-	if Var(name) != "" {
-		return SourceEnv
+	if src := SourceOf(name); src != SourceDefault {
+		return src
 	}
-	if name == "ZEROLLAMA_STORAGE_SECRET" && Var("ZEROLLAMA_STORAGE_SECRET_FILE") != "" {
-		return SourceEnv
+	if name == "ZEROLLAMA_STORAGE_SECRET" {
+		return SourceOf("ZEROLLAMA_STORAGE_SECRET_FILE")
 	}
 	return SourceDefault
 }
 
 // EffectiveConfig returns all known configuration entries sorted by Name, with
-// provenance ("env" vs "default") and sensitive values (*KEY*, *TOKEN*,
-// *SECRET*, *PASSWORD*) redacted.
+// provenance ("env", "yaml", or "default") and sensitive values (*KEY*,
+// *TOKEN*, *SECRET*, *PASSWORD*) redacted.
 func EffectiveConfig() []EffectiveEntry {
 	vars := AsMap()
 
-	// Include typed profile controls managed outside AsMap() so dump covers
-	// the full validated surface.
+	// Include typed profile and config-file controls managed outside AsMap() so
+	// dump covers the full validated surface.
+	if _, ok := vars[ServeProfileEnvVar]; !ok {
+		vars[ServeProfileEnvVar] = EnvVar{
+			Name:        ServeProfileEnvVar,
+			Value:       ServeProfile(),
+			Description: "Serve configuration profile preset (default, agent, low-vram, throughput)",
+		}
+	}
+	if _, ok := vars[ConfigPathEnvVar]; !ok {
+		vars[ConfigPathEnvVar] = EnvVar{
+			Name:        ConfigPathEnvVar,
+			Value:       DefaultConfigPath(),
+			Description: "Path to zerollama YAML configuration file (default ~/.zerollama/config.yaml)",
+		}
+	}
 	if _, ok := vars["ZEROLLAMA_L3_PROFILE"]; !ok {
 		vars["ZEROLLAMA_L3_PROFILE"] = EnvVar{
 			Name:        "ZEROLLAMA_L3_PROFILE",
@@ -106,12 +121,23 @@ func EffectiveConfig() []EffectiveEntry {
 		}
 	}
 
+	// Include any active YAML-configured keys not registered in AsMap().
+	for k, v := range yamlAppliedSnapshot() {
+		if _, ok := vars[k]; !ok && SourceOf(k) == SourceYAML {
+			vars[k] = EnvVar{
+				Name:        k,
+				Value:       v,
+				Description: "Configured via YAML config file",
+			}
+		}
+	}
+
 	entries := make([]EffectiveEntry, 0, len(vars))
 	for name, ev := range vars {
 		src := envSourceForKey(name)
 		val := formatEffectiveValue(ev.Value)
 		if isSensitiveKey(name) {
-			if src == SourceEnv || (val != "" && val != "(set/unset)") {
+			if src == SourceEnv || src == SourceYAML || (val != "" && val != "(set/unset)") {
 				val = redactedValue
 			} else {
 				val = ""
@@ -414,6 +440,12 @@ func validateBackendConflicts(addErr, addWarn func(key, msg string)) {
 }
 
 func validateProfilesAndEnums(addErr func(key, msg string)) {
+	if raw := strings.TrimSpace(Var(ServeProfileEnvVar)); raw != "" {
+		if _, ok := DescribeServeProfile(raw); !ok {
+			addErr(ServeProfileEnvVar, fmt.Sprintf("unknown serve profile %q (valid: %s)", raw, strings.Join(KnownServeProfiles(), ", ")))
+		}
+	}
+
 	if raw := strings.TrimSpace(Var("ZEROLLAMA_L3_PROFILE")); raw != "" {
 		switch strings.ToLower(raw) {
 		case "agent":

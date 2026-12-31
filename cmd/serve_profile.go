@@ -39,9 +39,19 @@ func resolveServeProfile(cmd *cobra.Command) string {
 	return envconfig.ServeProfile()
 }
 
-// applyServeProfile resolves and applies the serve profile, logging applied defaults
-// cleanly via slog.Info at serve startup.
+// applyServeProfile loads the default YAML config file (if present), then resolves
+// and applies the serve profile, logging applied defaults cleanly via slog.Info at
+// serve startup.
 func applyServeProfile(cmd *cobra.Command) (string, map[string]string, error) {
+	if yamlApplied, err := envconfig.LoadDefaultConfigFile(); err != nil {
+		return "", nil, err
+	} else if len(yamlApplied) > 0 {
+		slog.Info("loaded config file",
+			"path", envconfig.DefaultConfigPath(),
+			"applied_count", len(yamlApplied),
+		)
+	}
+
 	profile := resolveServeProfile(cmd)
 	applied, err := envconfig.ApplyServeProfile(profile)
 	if err != nil {

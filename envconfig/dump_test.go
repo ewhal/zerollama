@@ -1,6 +1,8 @@
 package envconfig
 
 import (
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -95,6 +97,65 @@ func TestEffectiveConfigRedactsSensitiveKeys(t *testing.T) {
 	}
 }
 
+func TestEffectiveConfigThreeWayProvenanceAndYAMLRedaction(t *testing.T) {
+	unsetForTest(t,
+		ServeProfileEnvVar,
+		"OLLAMA_MAX_QUEUE",
+		"OLLAMA_KEEP_ALIVE",
+		"OLLAMA_NUM_PARALLEL",
+		"ZEROLLAMA_MODALITY_IDLE_TTL",
+		"ELIZACLOUD_API_KEY",
+	)
+	// Explicit env wins over YAML.
+	t.Setenv("OLLAMA_MAX_QUEUE", "512")
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := `
+profile: agent
+env:
+  OLLAMA_MAX_QUEUE: 256
+  OLLAMA_KEEP_ALIVE: 15m
+  ZEROLLAMA_MODALITY_IDLE_TTL: 10m
+  ELIZACLOUD_API_KEY: yaml-super-secret
+`
+	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write temp config: %v", err)
+	}
+	applied, err := LoadConfigFile(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfigFile: %v", err)
+	}
+	t.Cleanup(func() { UnloadConfigKeys(applied) })
+
+	entries := EffectiveConfig()
+	byName := make(map[string]EffectiveEntry, len(entries))
+	for _, e := range entries {
+		byName[e.Name] = e
+	}
+
+	checks := []struct {
+		name   string
+		source string
+		value  string
+	}{
+		{"OLLAMA_MAX_QUEUE", SourceEnv, "512"},
+		{ServeProfileEnvVar, SourceYAML, "agent"},
+		{"OLLAMA_KEEP_ALIVE", SourceYAML, "15m0s"},
+		{"ZEROLLAMA_MODALITY_IDLE_TTL", SourceYAML, "10m"},
+		{"ELIZACLOUD_API_KEY", SourceYAML, redactedValue},
+		{"OLLAMA_NUM_PARALLEL", SourceDefault, "1"},
+	}
+	for _, c := range checks {
+		e, ok := byName[c.name]
+		if !ok {
+			t.Fatalf("%s missing from EffectiveConfig()", c.name)
+		}
+		if e.Source != c.source || e.Value != c.value {
+			t.Errorf("%s = {Source:%q Value:%q}, want {Source:%q Value:%q}", c.name, e.Source, e.Value, c.source, c.value)
+		}
+	}
+}
+
 func clearValidatedEnvs(t *testing.T) {
 	t.Helper()
 	keys := []string{
@@ -120,6 +181,7 @@ func clearValidatedEnvs(t *testing.T) {
 		"ZEROLLAMA_LLAMA_SERVER",
 		"ZEROLLAMA_LLAMA_CPP_BACKEND",
 		"ZEROLLAMA_EDGE",
+		"ZEROLLAMA_PROFILE",
 		"ZEROLLAMA_L3_PROFILE",
 		"ZEROLLAMA_INFERENCE_PROFILE",
 		"ZEROLLAMA_THINKING_GATE",
@@ -262,6 +324,7 @@ func TestValidateConfigBoundsAndProfiles(t *testing.T) {
 	t.Setenv("ZEROLLAMA_MEMORY_RECLAIM_THRESHOLD", "1.5")
 	t.Setenv("ZEROLLAMA_L3_PROFILE", "bogus-lane")
 	t.Setenv("ZEROLLAMA_INFERENCE_PROFILE", "hyperdrive")
+	t.Setenv("ZEROLLAMA_PROFILE", "not-a-profile")
 
 	issues := ValidateConfig()
 	checks := []struct {
@@ -274,6 +337,7 @@ func TestValidateConfigBoundsAndProfiles(t *testing.T) {
 		{"ZEROLLAMA_MEMORY_RECLAIM_THRESHOLD", "between 0 and 1"},
 		{"ZEROLLAMA_L3_PROFILE", "unknown L3 profile"},
 		{"ZEROLLAMA_INFERENCE_PROFILE", "unknown inference profile"},
+		{"ZEROLLAMA_PROFILE", "unknown serve profile"},
 	}
 	for _, c := range checks {
 		if !hasIssue(issues, SeverityError, c.key, c.substr) {

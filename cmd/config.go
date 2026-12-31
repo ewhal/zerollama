@@ -2,7 +2,10 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"text/tabwriter"
 
@@ -26,26 +29,88 @@ func NewConfigCommand() *cobra.Command {
 		SilenceUsage: true,
 	}
 	cmd.AddCommand(
+		newConfigInitCommand(),
 		newConfigDumpCommand(),
 		newConfigValidateCommand(),
 	)
 	return cmd
 }
 
+func newConfigInitCommand() *cobra.Command {
+	var targetPath string
+	var force bool
+
+	cmd := &cobra.Command{
+		Use:   "init",
+		Short: "Create a starter zerollama YAML configuration file",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			path := strings.TrimSpace(targetPath)
+			if path == "" {
+				path = envconfig.DefaultConfigPath()
+			} else if strings.HasPrefix(path, "~/") {
+				if home, err := os.UserHomeDir(); err == nil && home != "" {
+					path = filepath.Join(home, path[2:])
+				}
+			}
+
+			if _, err := os.Stat(path); err == nil {
+				if !force {
+					return fmt.Errorf("config file %q already exists (use --force to overwrite)", path)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("stat config file %q: %w", path, err)
+			}
+
+			if dir := filepath.Dir(path); dir != "" && dir != "." {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					return fmt.Errorf("create config directory %q: %w", dir, err)
+				}
+			}
+
+			if err := os.WriteFile(path, []byte(envconfig.SampleConfigYAML()), 0o600); err != nil {
+				return fmt.Errorf("write config file %q: %w", path, err)
+			}
+
+			fmt.Fprintf(cmd.OutOrStdout(), "wrote config template to %s\n", path)
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&targetPath, "path", "", "Destination path for the YAML config file (defaults to ~/.zerollama/config.yaml or $ZEROLLAMA_CONFIG)")
+	cmd.Flags().BoolVar(&force, "force", false, "Overwrite an existing config file")
+	return cmd
+}
+
 func newConfigDumpCommand() *cobra.Command {
 	var jsonOut bool
 	var changedOnly bool
+	var configPath string
 
 	cmd := &cobra.Command{
 		Use:   "dump",
-		Short: "Print effective configuration values and their source (env or default)",
+		Short: "Print effective configuration values and their source (env, yaml, or default)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			var (
+				applied map[string]string
+				err     error
+			)
+			if p := strings.TrimSpace(configPath); p != "" {
+				applied, err = envconfig.LoadConfigFile(p)
+			} else {
+				applied, err = envconfig.LoadDefaultConfigFile()
+			}
+			if err != nil {
+				return err
+			}
+			defer envconfig.UnloadConfigKeys(applied)
+
 			entries := envconfig.EffectiveConfig()
 			if changedOnly {
 				filtered := make([]envconfig.EffectiveEntry, 0, len(entries))
 				for _, e := range entries {
-					if e.Source == envconfig.SourceEnv {
+					if e.Source == envconfig.SourceEnv || e.Source == envconfig.SourceYAML {
 						filtered = append(filtered, e)
 					}
 				}
@@ -69,7 +134,8 @@ func newConfigDumpCommand() *cobra.Command {
 	}
 
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print effective configuration as JSON")
-	cmd.Flags().BoolVar(&changedOnly, "changed-only", false, "Only show variables explicitly set via environment")
+	cmd.Flags().BoolVar(&changedOnly, "changed-only", false, "Only show variables explicitly set via environment or YAML config")
+	cmd.Flags().StringVar(&configPath, "config", "", "Path to YAML configuration file to preview (defaults to ~/.zerollama/config.yaml if present)")
 	return cmd
 }
 
