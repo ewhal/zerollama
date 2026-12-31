@@ -31,9 +31,13 @@ type flagOptions struct {
 	outputFile   *string
 	debug        *bool
 	verbose      *bool
-	warmup       *int
-	promptTokens *int
-	numCtx       *int
+	warmup        *int
+	promptTokens  *int
+	numCtx        *int
+	agent         *bool
+	agentTurns    *int
+	agentPrefixKB *int
+	jsonOutput    *bool
 }
 
 type Metrics struct {
@@ -552,9 +556,13 @@ func main() {
 		outputFile:   flag.String("output", "", "Output file for results (stdout if empty)"),
 		verbose:      flag.Bool("v", false, "Show system information"),
 		debug:        flag.Bool("debug", false, "Show debug information"),
-		warmup:       flag.Int("warmup", 1, "Number of warmup requests before timing"),
-		promptTokens: flag.Int("prompt-tokens", 0, "Generate prompt targeting ~N tokens (0 = use -p prompt)"),
-		numCtx:       flag.Int("num-ctx", 0, "Context size (0 = server default)"),
+		warmup:        flag.Int("warmup", 1, "Number of warmup requests before timing"),
+		promptTokens:  flag.Int("prompt-tokens", 0, "Generate prompt targeting ~N tokens (0 = use -p prompt)"),
+		numCtx:        flag.Int("num-ctx", 0, "Context size (0 = server default)"),
+		agent:         flag.Bool("agent", false, "Run multi-turn coding-agent megaprompt benchmark against /api/chat"),
+		agentTurns:    flag.Int("agent-turns", defaultAgentTurns, "Number of sequential turns for --agent benchmark (minimum 2)"),
+		agentPrefixKB: flag.Int("agent-prefix-kb", defaultAgentPrefixKB, "Synthetic coding-agent system prompt + tool schema size in KiB"),
+		jsonOutput:    flag.Bool("json", false, "Output structured JSON (for --agent benchmark)"),
 	}
 
 	flag.Usage = func() {
@@ -567,8 +575,34 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  bench -model gemma3,llama3 -epochs 6\n")
 		fmt.Fprintf(os.Stderr, "  bench -model gemma3 -epochs 6 -prompt-tokens 512 -format csv\n")
 		fmt.Fprintf(os.Stderr, "  bench -host 127.0.0.1:11435 -model llama3.2:3b -epochs 3 -format csv\n")
+		fmt.Fprintf(os.Stderr, "  bench --agent --agent-turns 4 --agent-prefix-kb 16 llama3.2:3b\n")
 	}
 	flag.Parse()
+
+	if *fOpt.agent {
+		models := *fOpt.models
+		if models == "" && flag.NArg() > 0 {
+			models = strings.Join(flag.Args(), ",")
+		}
+		if len(models) == 0 {
+			fmt.Fprintf(os.Stderr, "ERROR: No model(s) specified to benchmark.\n")
+			flag.Usage()
+			os.Exit(1)
+		}
+		fOpt.models = &models
+
+		maxTokensSet := false
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "max-tokens" {
+				maxTokensSet = true
+			}
+		})
+		if err := BenchmarkAgent(fOpt, maxTokensSet); err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	if !slices.Contains([]string{"benchstat", "csv"}, *fOpt.format) {
 		fmt.Fprintf(os.Stderr, "ERROR: Unknown format '%s'\n", *fOpt.format)

@@ -13,7 +13,8 @@ A Go-based command-line tool for benchmarking Ollama models with configurable pa
  * Model metadata display (parameter size, quantization level, family)
  * VRAM and CPU memory usage tracking via running process info
  * Controlled prompt token length for reproducible benchmarks
- * Benchstat and CSV output formats
+ * Multi-turn coding-agent megaprompt benchmark (`--agent`) measuring cold vs warm sticky-prefix TTFT and prompt-eval speedups
+ * Benchstat, CSV, and JSON (`--json` for `--agent`) output formats
 
 ## Building from Source
 
@@ -55,6 +56,18 @@ benchstat -col /name gemma.bench
 ./ollama-bench -model gemma3 -epochs 6 -prompt-tokens 512
 ```
 
+### Agent Megaprompt Benchmark (`--agent`)
+
+Run a realistic multi-turn coding-agent transcript against `POST /api/chat` (streaming NDJSON) with a deterministic synthetic system prompt + tool schema block sized to `--agent-prefix-kb`, a sticky `options.prompt_cache_key`, and `options.zerollama` interactive QoS hints (`qos_class: "interactive"`, `project_id: "zerollama-bench"`):
+
+```
+./ollama-bench --agent llama3.2:3b
+./ollama-bench --agent --agent-turns 6 --agent-prefix-kb 64 qwen2.5-coder:7b
+./ollama-bench --agent --agent-turns 4 --agent-prefix-kb 256 --json -model llama3.2:3b
+```
+
+Turn 1 measures cold prefill + TTFT; turns 2..N measure warm sticky-prefix reuse and report `ColdTTFTMs -> WarmTTFTMs` and `ColdPromptEvalMs -> WarmPromptEvalMs` speedups alongside average decode throughput (`tok/s`).
+
 ### Advanced Example
 
 ```
@@ -79,6 +92,11 @@ benchstat -col /name gemma.bench
 | -output	| Output file for results			| "" (stdout)		|
 | -warmup	| Number of warmup requests before timing	| 1			|
 | -prompt-tokens	| Generate prompt targeting ~N tokens (0 = use -p)	| 0		|
+| -num-ctx	| Context size (0 = server default)		| 0		|
+| --agent	| Run multi-turn coding-agent megaprompt benchmark against `/api/chat`	| false	|
+| --agent-turns	| Number of sequential turns for `--agent` (minimum 2)	| 4		|
+| --agent-prefix-kb	| Synthetic coding-agent system prompt + tool schema size in KiB	| 16	|
+| --json	| Emit structured JSON output (for `--agent`)	| false		|
 | -v		| Verbose mode					| false			|
 | -debug	| Show debug information			| false			|
 
