@@ -194,7 +194,7 @@ class JobStatus(str, Enum):
 @dataclass
 class Job:
     id: str
-    cmd: str  # "train", "run_script", or "grpo"
+    cmd: str  # "train", "sleep", "run_script", or "grpo"
     data: Dict[str, Any]
     status: JobStatus = JobStatus.PENDING
     progress: float = 0.0
@@ -541,7 +541,10 @@ class WorkerState:
         lora_request: Optional[Dict[str, Any]] = None,
     ):
         """Load model and tokenizer (only if different from current)"""
-        if self.current_model_name == model_name and self.model is not None:
+        lora_request = lora_request or {}
+        # Pinned/adapter jobs must never inherit mutable cached training weights.
+        isolated = bool(lora_request.get("revision") or lora_request.get("initial_adapter"))
+        if not isolated and self.current_model_name == model_name and self.model is not None:
             # Reuse only when attention impl matches (FA path needs a reload).
             cur = getattr(self, "_attn_implementation", None)
             if cur == attn_implementation:
@@ -565,14 +568,16 @@ class WorkerState:
         try:
             # Cleanup previous model
             if self.model is not None:
-                del self.model
+                self.model = None
+                self.current_model_name = None
                 _empty_device_cache()
 
             # Load tokenizer
             self.tokenizer = AutoTokenizer.from_pretrained(
                 model_name,
                 trust_remote_code=True,
-                padding_side="right"
+                padding_side="right",
+                revision=lora_request.get("revision"),
             )
             if self.tokenizer.pad_token is None:
                 self.tokenizer.pad_token = self.tokenizer.eos_token
@@ -591,6 +596,7 @@ class WorkerState:
             load_kwargs: Dict[str, Any] = {
                 "trust_remote_code": True,
                 "quantization_config": bnb_config,
+                "revision": lora_request.get("revision"),
             }
             if self.device == "cuda":
                 load_kwargs["torch_dtype"] = torch.bfloat16
@@ -613,12 +619,18 @@ class WorkerState:
                 from training_optim import build_lora_kwargs
 
                 lora_kw = build_lora_kwargs(
-                    lora_request or {},
+                    lora_request,
                     lora_rank=lora_rank,
                     lora_alpha=lora_alpha,
                 )
                 lora_config = LoraConfig(task_type=TaskType.CAUSAL_LM, **lora_kw)
-                self.model = get_peft_model(self.model, lora_config)
+                if lora_request.get("initial_adapter"):
+                    from peft import PeftModel
+                    self.model = PeftModel.from_pretrained(
+                        self.model, lora_request["initial_adapter"], is_trainable=True
+                    )
+                else:
+                    self.model = get_peft_model(self.model, lora_config)
                 self.model.print_trainable_parameters()
 
             self.current_model_name = model_name
@@ -715,6 +727,9 @@ def job_processor():
             try:
                 if job.cmd == "train":
                     result = process_training_request(job.data)
+                elif job.cmd == "sleep":
+                    from training_sleep import run_sleep
+                    result = run_sleep(job.data, train=process_training_request, state=STATE)
                 elif job.cmd == "grpo":
                     from training_grpo import process_grpo_request
 
@@ -805,6 +820,10 @@ def process_training_request(request: Dict[str, Any]) -> Dict[str, Any]:
             lora_rank = request.get("lora_rank", 16)
             lora_alpha = request.get("lora_alpha", 32.0)
 
+            if "retention_objective" in request or "retention_weight" in request:
+                from training_distill import resolve_retention_objective
+                resolve_retention_objective(request, recipe=request.get("sleep_recipe"))
+
             # Ensure output directory exists
             Path(output_dir).mkdir(parents=True, exist_ok=True)
 
@@ -851,6 +870,9 @@ def process_training_request(request: Dict[str, Any]) -> Dict[str, Any]:
                         ),
                     }
                 attn_impl = "flash_attention_2"
+            if request.get("seed") is not None:
+                from transformers import set_seed
+                set_seed(int(request["seed"]))
             if not STATE.load_model(
                 model_name,
                 use_lora,
@@ -864,9 +886,6 @@ def process_training_request(request: Dict[str, Any]) -> Dict[str, Any]:
 
             STATE.send_progress(20.0, "Preparing dataset...")
 
-            # T8: chat-template–aware SFT (not hardcoded Alpaca). See training_format.py.
-            # Why: train on ### Instruction then serve ChatML/Llama templates → poor transfer.
-            from training_format import format_sft_corpus, resolve_format_mode
             from training_optim import (
                 resolve_completion_only_loss,
                 resolve_dataloader_pin_memory,
@@ -876,121 +895,140 @@ def process_training_request(request: Dict[str, Any]) -> Dict[str, Any]:
                 resolve_seed,
                 resolve_torch_compile,
             )
-            from training_labels import (
-                tokenize_and_pack_completion_only,
-                tokenize_completion_only_corpus,
-            )
+            distill = request.get("sleep_recipe") == "on_policy_distill_v1"
+            if distill:
+                tokenized = Dataset.from_list(training_data)
+                fmt_mode, completion_only = "hf", True
+                max_length = int(request["max_length"])
+                packing = padding_free = False
+            else:
+                # T8: chat-template–aware SFT (not hardcoded Alpaca). See training_format.py.
+                # Why: train on ### Instruction then serve ChatML/Llama templates → poor transfer.
+                from training_format import format_sft_corpus, resolve_format_mode
+                from training_labels import (
+                    tokenize_and_pack_completion_only,
+                    tokenize_completion_only_corpus,
+                )
 
-            fmt_mode = resolve_format_mode(request, STATE.tokenizer)
-            completion_only = resolve_completion_only_loss(request)
-            # max_length default 2048 (was 512); pad in collator only when padding_free=false.
-            max_length = int(request.get("max_length", 2048) or 2048)
-            if max_length < 64:
-                max_length = 64
-            from training_collate import (
-                build_sft_collator,
-                resolve_packing,
-                resolve_padding_free,
-            )
-            from training_pack import packing_stats, tokenize_and_pack
+                fmt_mode = resolve_format_mode(request, STATE.tokenizer)
+                completion_only = resolve_completion_only_loss(request)
+                # max_length default 2048 (was 512); pad in collator only when padding_free=false.
+                max_length = int(request.get("max_length", 2048) or 2048)
+                if max_length < 64:
+                    max_length = 64
+                from training_collate import (
+                    build_sft_collator,
+                    resolve_packing,
+                    resolve_padding_free,
+                )
+                from training_pack import packing_stats, tokenize_and_pack
 
-            packing = resolve_packing(request)
-            padding_free = resolve_padding_free(request)
-            if flash_kw and not padding_free:
-                return {
-                    "status": "error",
-                    "error": "padding_free_flash_attn requires padding_free=true",
-                }
+                packing = resolve_packing(request)
+                padding_free = resolve_padding_free(request)
+                if flash_kw and not padding_free:
+                    return {
+                        "status": "error",
+                        "error": "padding_free_flash_attn requires padding_free=true",
+                    }
 
-            if packing:
-                from datasets import Dataset as HFDataset
+                if request.get("strict_max_length"):
+                    texts = format_sft_corpus(
+                        training_data, tokenizer=STATE.tokenizer, request=request
+                    )
+                    if any(len(STATE.tokenizer.encode(text)) > max_length for text in texts):
+                        raise ValueError(
+                            "sleep example exceeds max_length; shorten it instead of truncating its answer"
+                        )
 
-                # T9: when completion_only, pack labeled rows so prompt -100 survives
-                # concat. modelfile cannot split prompt/response → fall back to
-                # full-token labels (same as unpacked modelfile path).
-                if completion_only and fmt_mode != "modelfile":
-                    packed = tokenize_and_pack_completion_only(
+                if packing:
+                    from datasets import Dataset as HFDataset
+
+                    # T9: when completion_only, pack labeled rows so prompt -100 survives
+                    # concat. modelfile cannot split prompt/response → fall back to
+                    # full-token labels (same as unpacked modelfile path).
+                    if completion_only and fmt_mode != "modelfile":
+                        packed = tokenize_and_pack_completion_only(
+                            training_data,
+                            STATE.tokenizer,
+                            max_length=max_length,
+                            mode=fmt_mode,
+                            request=request,
+                        )
+                        stats = packing_stats(len(training_data), packed)
+                        tokenized = HFDataset.from_dict(packed)
+                        STATE.send_progress(
+                            25.0,
+                            f"Dataset ready (format={fmt_mode}, packing=on, "
+                            f"completion_only=true, padding_free={str(padding_free).lower()}, "
+                            f"max_length={max_length}, samples={stats['samples_in']}→"
+                            f"{stats['blocks_out']} blocks, ~{stats['pack_ratio']:.1f}x)",
+                        )
+                    else:
+                        texts = format_sft_corpus(
+                            training_data, tokenizer=STATE.tokenizer, request=request
+                        )
+                        packed = tokenize_and_pack(texts, STATE.tokenizer, max_length)
+                        stats = packing_stats(len(texts), packed)
+                        tokenized = HFDataset.from_dict(packed)
+                        if completion_only and fmt_mode == "modelfile":
+                            STATE.send_progress(
+                                24.0,
+                                "Note: packing=on + format=modelfile skips "
+                                "completion_only_loss (no prompt/response split)",
+                            )
+                        STATE.send_progress(
+                            25.0,
+                            f"Dataset ready (format={fmt_mode}, packing=on, "
+                            f"padding_free={str(padding_free).lower()}, "
+                            f"max_length={max_length}, samples={stats['samples_in']}→"
+                            f"{stats['blocks_out']} blocks, ~{stats['pack_ratio']:.1f}x)",
+                        )
+                elif completion_only and fmt_mode != "modelfile":
+                    from datasets import Dataset as HFDataset
+
+                    labeled = tokenize_completion_only_corpus(
                         training_data,
                         STATE.tokenizer,
                         max_length=max_length,
                         mode=fmt_mode,
                         request=request,
                     )
-                    stats = packing_stats(len(training_data), packed)
-                    tokenized = HFDataset.from_dict(packed)
+                    tokenized = HFDataset.from_dict(labeled)
                     STATE.send_progress(
                         25.0,
-                        f"Dataset ready (format={fmt_mode}, packing=on, "
+                        f"Dataset ready (format={fmt_mode}, packing=off, "
                         f"completion_only=true, padding_free={str(padding_free).lower()}, "
-                        f"max_length={max_length}, samples={stats['samples_in']}→"
-                        f"{stats['blocks_out']} blocks, ~{stats['pack_ratio']:.1f}x)",
+                        f"max_length={max_length}, n={len(training_data)})",
                     )
                 else:
                     texts = format_sft_corpus(
                         training_data, tokenizer=STATE.tokenizer, request=request
                     )
-                    packed = tokenize_and_pack(texts, STATE.tokenizer, max_length)
-                    stats = packing_stats(len(texts), packed)
-                    tokenized = HFDataset.from_dict(packed)
-                    if completion_only and fmt_mode == "modelfile":
-                        STATE.send_progress(
-                            24.0,
-                            "Note: packing=on + format=modelfile skips "
-                            "completion_only_loss (no prompt/response split)",
+
+                    def tokenize_fn(examples):
+                        return STATE.tokenizer(
+                            examples["text"],
+                            truncation=True,
+                            max_length=max_length,
+                            padding=False,
                         )
+
+                    map_kw: Dict[str, Any] = {"batched": True, "remove_columns": ["text"]}
+                    num_proc = int(request.get("dataset_num_proc", 0) or 0)
+                    if num_proc > 1:
+                        map_kw["num_proc"] = num_proc
+                    dataset = Dataset.from_dict({"text": texts})
+                    tokenized = dataset.map(tokenize_fn, **map_kw)
                     STATE.send_progress(
                         25.0,
-                        f"Dataset ready (format={fmt_mode}, packing=on, "
+                        f"Dataset ready (format={fmt_mode}, packing=off, "
                         f"padding_free={str(padding_free).lower()}, "
-                        f"max_length={max_length}, samples={stats['samples_in']}→"
-                        f"{stats['blocks_out']} blocks, ~{stats['pack_ratio']:.1f}x)",
+                        f"max_length={max_length}, n={len(texts)})",
                     )
-            elif completion_only and fmt_mode != "modelfile":
-                from datasets import Dataset as HFDataset
-
-                labeled = tokenize_completion_only_corpus(
-                    training_data,
-                    STATE.tokenizer,
-                    max_length=max_length,
-                    mode=fmt_mode,
-                    request=request,
-                )
-                tokenized = HFDataset.from_dict(labeled)
-                STATE.send_progress(
-                    25.0,
-                    f"Dataset ready (format={fmt_mode}, packing=off, "
-                    f"completion_only=true, padding_free={str(padding_free).lower()}, "
-                    f"max_length={max_length}, n={len(training_data)})",
-                )
-            else:
-                texts = format_sft_corpus(
-                    training_data, tokenizer=STATE.tokenizer, request=request
-                )
-
-                def tokenize_fn(examples):
-                    return STATE.tokenizer(
-                        examples["text"],
-                        truncation=True,
-                        max_length=max_length,
-                        padding=False,
-                    )
-
-                map_kw: Dict[str, Any] = {"batched": True, "remove_columns": ["text"]}
-                num_proc = int(request.get("dataset_num_proc", 0) or 0)
-                if num_proc > 1:
-                    map_kw["num_proc"] = num_proc
-                dataset = Dataset.from_dict({"text": texts})
-                tokenized = dataset.map(tokenize_fn, **map_kw)
-                STATE.send_progress(
-                    25.0,
-                    f"Dataset ready (format={fmt_mode}, packing=off, "
-                    f"padding_free={str(padding_free).lower()}, "
-                    f"max_length={max_length}, n={len(texts)})",
-                )
 
             STATE.send_progress(30.0, "Starting training...")
 
-            grad_ckpt = resolve_gradient_checkpointing(request, device=STATE.device)
+            grad_ckpt = not distill and resolve_gradient_checkpointing(request, device=STATE.device)
             if grad_ckpt and STATE.model is not None:
                 try:
                     STATE.model.gradient_checkpointing_enable(
@@ -1002,7 +1040,7 @@ def process_training_request(request: Dict[str, Any]) -> Dict[str, Any]:
                     print(f"WORKER: gradient_checkpointing skipped: {e}", flush=True)
                     grad_ckpt = False
 
-            if resolve_torch_compile(request) and STATE.model is not None:
+            if not distill and resolve_torch_compile(request) and STATE.model is not None:
                 try:
                     STATE.model = torch.compile(STATE.model)  # type: ignore[assignment]
                     print("WORKER: torch.compile enabled", flush=True)
@@ -1039,6 +1077,11 @@ def process_training_request(request: Dict[str, Any]) -> Dict[str, Any]:
                 "dataloader_pin_memory": pin_mem,
                 "gradient_checkpointing": grad_ckpt,
             }
+            if grad_ckpt:
+                # Trainer enables checkpointing again at train() entry. Preserve
+                # non-reentrant mode: frozen embedding inputs need not require
+                # gradients for LoRA parameters inside the checkpointed block.
+                ta_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
             if seed is not None:
                 ta_kwargs["seed"] = seed
             if request.get("max_steps") is not None:
@@ -1124,26 +1167,43 @@ def process_training_request(request: Dict[str, Any]) -> Dict[str, Any]:
                         metrics=metrics,
                     )
 
-            data_collator, collate_mode = build_sft_collator(
-                STATE.tokenizer,
-                padding_free=padding_free,
-                flash_attn_kwargs=flash_kw,
-            )
-            STATE.send_progress(
-                28.0,
-                f"Collator={collate_mode} (padding_free={str(padding_free).lower()})",
-            )
+            if distill:
+                from training_distill import make_distillation_trainer
+                collate_mode = "on_policy_single_example"
+                trainer = make_distillation_trainer(
+                    trainer_class=Trainer,
+                    model=STATE.model,
+                    args=training_args,
+                    train_dataset=tokenized,
+                    tokenizer=STATE.tokenizer,
+                    request=request,
+                    callbacks=[MetricsProgressCallback()],
+                )
+            else:
+                data_collator, collate_mode = build_sft_collator(
+                    STATE.tokenizer,
+                    padding_free=padding_free,
+                    flash_attn_kwargs=flash_kw,
+                )
+                STATE.send_progress(
+                    28.0,
+                    f"Collator={collate_mode} (padding_free={str(padding_free).lower()})",
+                )
 
-            trainer = Trainer(
-                model=STATE.model,
-                args=training_args,
-                train_dataset=tokenized,
-                data_collator=data_collator,
-                callbacks=[MetricsProgressCallback()],
-            )
+                trainer = Trainer(
+                    model=STATE.model,
+                    args=training_args,
+                    train_dataset=tokenized,
+                    data_collator=data_collator,
+                    callbacks=[MetricsProgressCallback()],
+                )
 
             # Train
-            train_result = trainer.train()
+            try:
+                train_result = trainer.train()
+            finally:
+                if distill:
+                    trainer.release_teacher()
 
             from training_save import save_and_export_sft
 
@@ -1152,7 +1212,7 @@ def process_training_request(request: Dict[str, Any]) -> Dict[str, Any]:
                 # does not compete with resident training weights.
                 STATE.unload_model(reason="export_unload")
 
-            return save_and_export_sft(
+            result = save_and_export_sft(
                 request=request,
                 model=STATE.model,
                 tokenizer=STATE.tokenizer,
@@ -1174,6 +1234,24 @@ def process_training_request(request: Dict[str, Any]) -> Dict[str, Any]:
                 progress=STATE.send_progress,
                 unload_fn=_unload_for_export,
             )
+            result["learning_rate"] = learning_rate
+            result["device"] = STATE.device
+            result["accelerator_backend"] = (
+                "rocm" if STATE.device == "cuda" and getattr(torch.version, "hip", None)
+                else STATE.device
+            )
+            if distill:
+                result["distillation"] = dict(
+                    trainer.distill_metrics,
+                    divergence="forward_kl",
+                    temperature=1.0,
+                    weight=request["distill_weight"],
+                    max_new_tokens=request["distill_max_tokens"],
+                    teacher_device="cpu",
+                    normalization="mean_continuation_tokens",
+                    teacher_context=request.get("teacher_context") or "system_reference_v1",
+                )
+            return result
 
         except Exception as e:
             traceback.print_exc()
@@ -1683,15 +1761,15 @@ def handle_request(request: Dict[str, Any], client_id: Optional[str] = None) -> 
     
     elif cmd == "submit_job":
         # Queue a training job (non-blocking)
-        job_cmd = request.get("job_cmd", "train")  # train | run_script | grpo
+        job_cmd = request.get("job_cmd", "train")  # train | sleep | run_script | grpo
         if job_cmd in ("", "sft"):
             job_cmd = "train"
         elif job_cmd == "rl":
             job_cmd = "grpo"
-        if job_cmd not in ("train", "run_script", "grpo"):
+        if job_cmd not in ("train", "sleep", "run_script", "grpo"):
             return {
                 "status": "error",
-                "error": f"unknown job_cmd {job_cmd!r} (want train|run_script|grpo|rl)",
+                "error": f"unknown job_cmd {job_cmd!r} (want train|sleep|run_script|grpo|rl)",
             }
         data = request.get("data", {})
         job_id = JOB_QUEUE.submit(job_cmd, data, client_id)
