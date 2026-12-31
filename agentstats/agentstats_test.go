@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ollama/ollama/agentstats"
@@ -94,5 +95,117 @@ func TestMaybeRecordRunnerLine(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "mlx_cache") {
 		t.Fatalf("missing mlx_cache in %q", string(raw))
+	}
+}
+
+func TestTelemetryCacheHitRatio(t *testing.T) {
+	tests := []struct {
+		name string
+		snap agentstats.Telemetry
+		want float64
+	}{
+		{
+			name: "zero prompt tokens",
+			snap: agentstats.Telemetry{PromptTokensTotal: 0, CachedTokensTotal: 0},
+			want: 0,
+		},
+		{
+			name: "zero prompt tokens with non-zero cached",
+			snap: agentstats.Telemetry{PromptTokensTotal: 0, CachedTokensTotal: 100},
+			want: 0,
+		},
+		{
+			name: "normal ratio",
+			snap: agentstats.Telemetry{PromptTokensTotal: 1000, CachedTokensTotal: 750},
+			want: 0.75,
+		},
+		{
+			name: "exact 1.0",
+			snap: agentstats.Telemetry{PromptTokensTotal: 500, CachedTokensTotal: 500},
+			want: 1.0,
+		},
+		{
+			name: "cached exceeds prompt clamped to 1.0",
+			snap: agentstats.Telemetry{PromptTokensTotal: 500, CachedTokensTotal: 700},
+			want: 1.0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.snap.CacheHitRatio(); got != tc.want {
+				t.Fatalf("CacheHitRatio() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRecordAgentTurnAndTelemetrySnapshot(t *testing.T) {
+	before := agentstats.TelemetrySnapshot()
+
+	agentstats.RecordAgentTurn(1000, 800, false)
+	agentstats.RecordAgentTurn(500, 200, true)
+	// Negative token counts should be ignored safely without underflow.
+	agentstats.RecordAgentTurn(-10, -5, false)
+
+	after := agentstats.TelemetrySnapshot()
+
+	if d := after.TurnsTotal - before.TurnsTotal; d != 3 {
+		t.Fatalf("TurnsTotal delta = %d, want 3", d)
+	}
+	if d := after.PromptTokensTotal - before.PromptTokensTotal; d != 1500 {
+		t.Fatalf("PromptTokensTotal delta = %d, want 1500", d)
+	}
+	if d := after.CachedTokensTotal - before.CachedTokensTotal; d != 1000 {
+		t.Fatalf("CachedTokensTotal delta = %d, want 1000", d)
+	}
+	if d := after.PreemptedTotal - before.PreemptedTotal; d != 1 {
+		t.Fatalf("PreemptedTotal delta = %d, want 1", d)
+	}
+	if ratio := after.CacheHitRatio(); ratio <= 0 || ratio > 1 {
+		t.Fatalf("CacheHitRatio() = %v, want in (0, 1]", ratio)
+	}
+}
+
+func TestRecordAgentTurnConcurrent(t *testing.T) {
+	before := agentstats.TelemetrySnapshot()
+
+	const goroutines = 16
+	const turnsEach = 250
+
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for g := range goroutines {
+		go func(id int) {
+			defer wg.Done()
+			for i := range turnsEach {
+				agentstats.RecordAgentTurn(100, 60, (id+i)%5 == 0)
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	after := agentstats.TelemetrySnapshot()
+
+	wantTurns := uint64(goroutines * turnsEach)
+	if d := after.TurnsTotal - before.TurnsTotal; d != wantTurns {
+		t.Fatalf("TurnsTotal delta = %d, want %d", d, wantTurns)
+	}
+	if d := after.PromptTokensTotal - before.PromptTokensTotal; d != wantTurns*100 {
+		t.Fatalf("PromptTokensTotal delta = %d, want %d", d, wantTurns*100)
+	}
+	if d := after.CachedTokensTotal - before.CachedTokensTotal; d != wantTurns*60 {
+		t.Fatalf("CachedTokensTotal delta = %d, want %d", d, wantTurns*60)
+	}
+	wantPreempted := uint64(0)
+	for g := range goroutines {
+		for i := range turnsEach {
+			if (g+i)%5 == 0 {
+				wantPreempted++
+			}
+		}
+	}
+	if d := after.PreemptedTotal - before.PreemptedTotal; d != wantPreempted {
+		t.Fatalf("PreemptedTotal delta = %d, want %d", d, wantPreempted)
 	}
 }

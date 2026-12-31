@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ollama/ollama/version"
@@ -143,6 +144,64 @@ func rotatePreviousLog(logPath string) string {
 		return ""
 	}
 	return archive
+}
+
+// Telemetry is a point-in-time snapshot of process-wide agent loop counters.
+type Telemetry struct {
+	TurnsTotal        uint64
+	PromptTokensTotal uint64
+	CachedTokensTotal uint64
+	PreemptedTotal    uint64
+}
+
+// CacheHitRatio returns CachedTokensTotal / PromptTokensTotal clamped to [0, 1],
+// or 0 when PromptTokensTotal == 0.
+func (t Telemetry) CacheHitRatio() float64 {
+	if t.PromptTokensTotal == 0 {
+		return 0
+	}
+	ratio := float64(t.CachedTokensTotal) / float64(t.PromptTokensTotal)
+	if ratio < 0 {
+		return 0
+	}
+	if ratio > 1 {
+		return 1
+	}
+	return ratio
+}
+
+var (
+	telemetryTurnsTotal        atomic.Uint64
+	telemetryPromptTokensTotal atomic.Uint64
+	telemetryCachedTokensTotal atomic.Uint64
+	telemetryPreemptedTotal    atomic.Uint64
+)
+
+// RecordAgentTurn updates lock-free process-wide agent loop telemetry counters.
+// Non-positive token counts are ignored when accumulating totals so counters
+// remain monotonic.
+func RecordAgentTurn(promptTokens, cachedTokens int64, preempted bool) {
+	telemetryTurnsTotal.Add(1)
+	if promptTokens > 0 {
+		telemetryPromptTokensTotal.Add(uint64(promptTokens))
+	}
+	if cachedTokens > 0 {
+		telemetryCachedTokensTotal.Add(uint64(cachedTokens))
+	}
+	if preempted {
+		telemetryPreemptedTotal.Add(1)
+	}
+}
+
+// TelemetrySnapshot returns a lock-free snapshot of the process-wide agent
+// telemetry counters.
+func TelemetrySnapshot() Telemetry {
+	return Telemetry{
+		TurnsTotal:        telemetryTurnsTotal.Load(),
+		PromptTokensTotal: telemetryPromptTokensTotal.Load(),
+		CachedTokensTotal: telemetryCachedTokensTotal.Load(),
+		PreemptedTotal:    telemetryPreemptedTotal.Load(),
+	}
 }
 
 func closeLocked() {

@@ -7,6 +7,9 @@ import (
 	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
+
+	"github.com/ollama/ollama/agentstats"
+	"github.com/ollama/ollama/server/modality/loopbackproc"
 )
 
 // Prometheus counters for GET /api/metrics (hand-rolled; no prometheus client dep).
@@ -91,6 +94,57 @@ func (s *Server) MetricsHandler(c *gin.Context) {
 	writeCounter("zerollama_inference_queue_rejects_total", "Requests rejected for max queue (ErrMaxQueue)", metricsQueueRejects.Load())
 	writeCounter("zerollama_runner_crashes_total", "Runner/process crash or exit errors", metricsRunnerCrashes.Load())
 	writeRouterMetrics(&b)
+	writeModalitySidecarMetrics(&b, loopbackproc.DefaultRegistry)
+	writeAgentTelemetryMetrics(&b, agentstats.TelemetrySnapshot())
 
 	c.Data(http.StatusOK, "text/plain; version=0.0.4; charset=utf-8", []byte(b.String()))
+}
+
+func writeModalitySidecarMetrics(b *strings.Builder, reg *loopbackproc.Registry) {
+	var snaps []loopbackproc.Status
+	if reg != nil {
+		snaps = reg.Snapshots()
+	}
+
+	fmt.Fprintf(b, "# HELP zerollama_modality_sidecars_total Number of active registered loopback modality sidecars\n")
+	fmt.Fprintf(b, "# TYPE zerollama_modality_sidecars_total gauge\n")
+	fmt.Fprintf(b, "zerollama_modality_sidecars_total %d\n", len(snaps))
+
+	fmt.Fprintf(b, "# HELP zerollama_modality_sidecar_state Current lifecycle state of each registered modality sidecar (1=active)\n")
+	fmt.Fprintf(b, "# TYPE zerollama_modality_sidecar_state gauge\n")
+	for _, st := range snaps {
+		fmt.Fprintf(b, "zerollama_modality_sidecar_state{name=%q,state=%q} 1\n", st.Name, st.State)
+	}
+
+	fmt.Fprintf(b, "# HELP zerollama_modality_sidecar_idle_seconds Seconds since last activity for each registered modality sidecar\n")
+	fmt.Fprintf(b, "# TYPE zerollama_modality_sidecar_idle_seconds gauge\n")
+	for _, st := range snaps {
+		idleSec := 0.0
+		if st.IdleDuration > 0 {
+			idleSec = st.IdleDuration.Seconds()
+		}
+		fmt.Fprintf(b, "zerollama_modality_sidecar_idle_seconds{name=%q} %g\n", st.Name, idleSec)
+	}
+}
+
+func writeAgentTelemetryMetrics(b *strings.Builder, snap agentstats.Telemetry) {
+	fmt.Fprintf(b, "# HELP zerollama_agent_turns_total Total agent loop turns recorded\n")
+	fmt.Fprintf(b, "# TYPE zerollama_agent_turns_total counter\n")
+	fmt.Fprintf(b, "zerollama_agent_turns_total %d\n", snap.TurnsTotal)
+
+	fmt.Fprintf(b, "# HELP zerollama_agent_prompt_tokens_total Total agent prompt tokens processed\n")
+	fmt.Fprintf(b, "# TYPE zerollama_agent_prompt_tokens_total counter\n")
+	fmt.Fprintf(b, "zerollama_agent_prompt_tokens_total %d\n", snap.PromptTokensTotal)
+
+	fmt.Fprintf(b, "# HELP zerollama_agent_cached_tokens_total Total agent prompt tokens served from cache\n")
+	fmt.Fprintf(b, "# TYPE zerollama_agent_cached_tokens_total counter\n")
+	fmt.Fprintf(b, "zerollama_agent_cached_tokens_total %d\n", snap.CachedTokensTotal)
+
+	fmt.Fprintf(b, "# HELP zerollama_agent_cache_hit_ratio Ratio of cached tokens to prompt tokens across agent turns\n")
+	fmt.Fprintf(b, "# TYPE zerollama_agent_cache_hit_ratio gauge\n")
+	fmt.Fprintf(b, "zerollama_agent_cache_hit_ratio %g\n", snap.CacheHitRatio())
+
+	fmt.Fprintf(b, "# HELP zerollama_agent_preempted_total Total agent turns preempted\n")
+	fmt.Fprintf(b, "# TYPE zerollama_agent_preempted_total counter\n")
+	fmt.Fprintf(b, "zerollama_agent_preempted_total %d\n", snap.PreemptedTotal)
 }

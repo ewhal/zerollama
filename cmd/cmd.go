@@ -1107,6 +1107,7 @@ func ListRunningHandler(cmd *cobra.Command, args []string) error {
 		})
 	}
 	printPsTable(os.Stdout, out, showProjects, terminalWidth())
+	printModalitySidecars(cmd.Context(), client, os.Stdout)
 	return nil
 }
 
