@@ -65,7 +65,7 @@ check: ## Run offline checks (pin sync, GPU scripts, patch doctor & audit)
 	./scripts/check_pin_sync.sh
 	./scripts/check_gpu_scripts.sh
 	./scripts/vendor/llama_patch_doctor.sh
-	./scripts/vendor/audit_llama_patches.py --json >/dev/null
+	./scripts/vendor/audit_llama_patches.py --fail-on-duplicates --json >/dev/null
 
 check-pin: ## Verify llama.cpp pin consistency across repo files
 	./scripts/check_pin_sync.sh

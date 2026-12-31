@@ -1,0 +1,1501 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: nobody <>
+Date: Thu, 31 Dec 2026 19:23:28 +1000
+Subject: [PATCH] llama: centralized neuron-steer residual and pre-down mul
+ hook
+
+Consolidates the per-architecture dense, routed-MoE, shared-expert, and
+pre-down multiplicative neuron-steer hooks into llm_graph_context::build_ffn()
+and llm_graph_context::build_moe_ffn(), keeping upstream build_moe_ffn
+signatures intact and dropping the 60+ architecture whitelist.
+
+Includes:
+- src/llama-neuron-steer.h host state (dense, expert_tables, shared, mul_dense, mul_moe)
+- C API (llama_set_neuron_residual, llama_set_neuron_expert_residual, llama_clear_neuron_residuals)
+- Server slot/cache/warm-disk/donor isolation via neuron_steer_hash
+- Centralized trunk-scoped hooks in build_ffn() and build_moe_ffn() (handling
+  Llama4 weight_before_ffn, Gemma4 down_exps scale, Zaya1 skip class, and
+  skipping MTP / latent MoE / non-FFN callers automatically)
+- 10 non-build_ffn exception call sites (gemma3n, bitnet, apertus, ricursive,
+  kimi-k3, kimi-k31, mamba, nemotron-h, rwkv6, rwkv7)
+---
+ include/llama.h                    |  20 ++
+ src/llama-context.cpp              |  66 +++++++
+ src/llama-context.h                |   8 +
+ src/llama-graph.cpp                | 307 +++++++++++++++++++++++++++++
+ src/llama-graph.h                  |  85 ++++++++
+ src/llama-neuron-steer.h           | 176 +++++++++++++++++
+ src/models/apertus.cpp             |   1 +
+ src/models/bitnet.cpp              |   1 +
+ src/models/gemma3n.cpp             |   5 +
+ src/models/kimi-k3.cpp             |   2 +
+ src/models/kimi-k31.cpp            |   2 +
+ src/models/mamba.cpp               |   1 +
+ src/models/models.h                |   3 +-
+ src/models/nemotron-h.cpp          |   2 +
+ src/models/ricursive.cpp           |   1 +
+ src/models/rwkv6-base.cpp          |   7 +-
+ src/models/rwkv6.cpp               |   2 +-
+ src/models/rwkv7.cpp               |   1 +
+ tools/server/server-context.cpp    |  49 ++++-
+ tools/server/server-schema.cpp     |  63 ++++++
+ tools/server/server-slot-sched.cpp |  64 ++++--
+ tools/server/server-slot-sched.h   |  12 +-
+ tools/server/server-task.h         |   6 +
+ tools/server/server-warm-disk.h    |   4 +-
+ 24 files changed, 858 insertions(+), 30 deletions(-)
+ create mode 100644 src/llama-neuron-steer.h
+
+diff --git a/include/llama.h b/include/llama.h
+index a6c084c..ef447b2 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -816,6 +816,26 @@ extern "C" {
+                          int32_t   il_start,
+                          int32_t   il_end);
+ 
++    // Dense residual steer: set layer il's residual vector (n_embd floats).
++    // Call llama_clear_neuron_residuals before applying a new set so a steered
++    // batch cannot leave its vector for the next unsteered batch.
++    LLAMA_API void llama_set_neuron_residual(
++            struct llama_context * ctx,
++                         int32_t   il,
++                     const float * data,
++                         int32_t   n_embd);
++
++    // MoE: expert >= 0 is a routed expert; expert == -1 is the shared expert.
++    LLAMA_API void llama_set_neuron_expert_residual(
++            struct llama_context * ctx,
++                         int32_t   il,
++                         int32_t   expert,
++                     const float * data,
++                         int32_t   n_embd);
++
++    LLAMA_API void llama_clear_neuron_residuals(
++            struct llama_context * ctx);
++
+     //
+     // Memory
+     //
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 909e539..8a435d6 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2415,6 +2415,41 @@ bool llama_context::set_adapter_cvec(
+     return res;
+ }
+ 
++void llama_context::set_neuron_residual(int32_t il, const float * data, int32_t n_embd) {
++    const int32_t n_layer = (int32_t) model.hparams.n_layer();
++    const int32_t n_embd_model = (int32_t) model.hparams.n_embd;
++    neuron_steer.ensure(n_layer, n_embd_model);
++    if (n_embd != n_embd_model) {
++        LLAMA_LOG_WARN("%s: n_embd %d != model %d\n", __func__, n_embd, n_embd_model);
++        return;
++    }
++    neuron_steer.set(il, data, n_embd);
++}
++
++void llama_context::set_neuron_expert_residual(int32_t il, int32_t expert, const float * data, int32_t n_embd) {
++    const int32_t n_layer = (int32_t) model.hparams.n_layer();
++    const int32_t n_embd_model = (int32_t) model.hparams.n_embd;
++    const int32_t n_expert = (int32_t) model.hparams.n_expert;
++    neuron_steer.ensure(n_layer, n_embd_model);
++    if (n_embd != n_embd_model) {
++        LLAMA_LOG_WARN("%s: n_embd %d != model %d\n", __func__, n_embd, n_embd_model);
++        return;
++    }
++    if (expert == -1) {
++        neuron_steer.set_shared(il, data, n_embd);
++        return;
++    }
++    if (n_expert <= 0) {
++        LLAMA_LOG_WARN("%s: model has no experts\n", __func__);
++        return;
++    }
++    neuron_steer.set_expert(il, expert, data, n_embd, n_expert);
++}
++
++void llama_context::clear_neuron_residuals() {
++    neuron_steer.clear();
++}
++
+ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+     if (mctx && !mctx->apply()) {
+         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+@@ -3752,6 +3787,7 @@ llm_graph_params llama_context::graph_params(
+         /*.mctx        =*/ mctx,
+         /*.cross       =*/ &cross,
+         /*.moe_cache   =*/ moe_cache.get(),
++        /*.neuron_steer =*/ &neuron_steer,
+         /*.layer_inp_dev =*/ layer_inp_dev,
+         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
+         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
+@@ -5762,6 +5798,36 @@ int32_t llama_set_adapter_cvec(
+     return res ? 0 : -1;
+ }
+ 
++void llama_set_neuron_residual(
++        llama_context * ctx,
++              int32_t   il,
++          const float * data,
++              int32_t   n_embd) {
++    if (ctx == nullptr) {
++        return;
++    }
++    ctx->set_neuron_residual(il, data, n_embd);
++}
++
++void llama_set_neuron_expert_residual(
++        llama_context * ctx,
++              int32_t   il,
++              int32_t   expert,
++          const float * data,
++              int32_t   n_embd) {
++    if (ctx == nullptr) {
++        return;
++    }
++    ctx->set_neuron_expert_residual(il, expert, data, n_embd);
++}
++
++void llama_clear_neuron_residuals(llama_context * ctx) {
++    if (ctx == nullptr) {
++        return;
++    }
++    ctx->clear_neuron_residuals();
++}
++
+ //
+ // memory
+ //
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 4ee304a..a9e3d34 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -8,6 +8,7 @@
+ #include "llama-impl.h"
+ #include "llama-memory.h"
+ #include "llama-moe-cache.h"
++#include "llama-neuron-steer.h"
+ 
+ #include "ggml-cpp.h"
+ #include "ggml-opt.h"
+@@ -165,6 +166,12 @@ struct llama_context {
+                 int32_t   il_start,
+                 int32_t   il_end);
+ 
++    // Residual steer: set one layer's dense/expert/shared residual vector (n_embd floats).
++    // Clear all layers with clear_neuron_residuals. Graph inputs read these each decode.
++    void set_neuron_residual(int32_t il, const float * data, int32_t n_embd);
++    void set_neuron_expert_residual(int32_t il, int32_t expert, const float * data, int32_t n_embd);
++    void clear_neuron_residuals();
++
+     // process a single ubatch with a specific graph type
+     // if memory_context is provided, it will be applied first to the context's memory
+     // ret contains the status of the graph computation
+@@ -378,6 +385,7 @@ private:
+ 
+     llama_adapter_cvec_ptr  cvec;
+     llama_adapter_loras_ptr loras;
++    llama_neuron_steer      neuron_steer;
+ 
+     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 925dfe8..3c864d2 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1,5 +1,6 @@
+ #include "llama-graph.h"
+ 
++#include "llama-neuron-steer.h"
+ #include "llama-shortlist.h"
+ #include "llama-impl.h"
+ #include "llama-model.h"
+@@ -1869,6 +1870,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     mctx             (params.mctx),
+     cross            (params.cross),
+     moe_cache        (params.moe_cache),
++    neuron_steer     (params.neuron_steer),
+     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
+     layer_inp_dev    (params.layer_inp_dev),
+     layer_inp_src    (params.layer_inp_src),
+@@ -1902,6 +1904,240 @@ ggml_tensor * llm_graph_context::build_cvec(
+     return cvec->apply_to(ctx0, cur, il);
+ }
+ 
++void llm_graph_input_neuron_steer::set_input(const llama_ubatch * ubatch) {
++    GGML_UNUSED(ubatch);
++    if (vec == nullptr) {
++        return;
++    }
++    std::vector<float> zeros((size_t) n_embd, 0.0f);
++    const float * src = zeros.data();
++    if (steer != nullptr) {
++        if (const float * v = steer->get(il)) {
++            src = v;
++        }
++    }
++    ggml_backend_tensor_set(vec, src, 0, (size_t) n_embd * sizeof(float));
++}
++
++bool llm_graph_input_neuron_steer::can_reuse(const llm_graph_params & params) {
++    GGML_UNUSED(params);
++    // Topology is fixed: one F32[n_embd] input per dense layer.
++    return vec != nullptr && vec->ne[0] == n_embd;
++}
++
++ggml_tensor * llm_graph_context::build_neuron_residual(
++         ggml_tensor * cur,
++                 int   il) const {
++    auto inp = std::make_unique<llm_graph_input_neuron_steer>(n_embd, il, neuron_steer);
++
++    ggml_tensor * vec = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_embd);
++    ggml_set_input(vec);
++    ggml_set_name(vec, ("neuron_res_" + std::to_string(il)).c_str());
++    inp->vec = vec;
++    cb(vec, "neuron_res", il);
++
++    res->add_input(std::move(inp));
++
++    return ggml_add(ctx0, cur, vec);
++}
++
++void llm_graph_input_neuron_mul::set_input(const llama_ubatch * ubatch) {
++    GGML_UNUSED(ubatch);
++    if (fac == nullptr) {
++        return;
++    }
++    std::vector<float> ones((size_t) n_ff, 1.0f);
++    const float * src = ones.data();
++    if (steer != nullptr) {
++        int32_t got = 0;
++        if (const float * v = steer->get_mul_dense(il, &got)) {
++            if (got == (int32_t) n_ff) {
++                src = v;
++            }
++        }
++    }
++    ggml_backend_tensor_set(fac, src, 0, (size_t) n_ff * sizeof(float));
++}
++
++bool llm_graph_input_neuron_mul::can_reuse(const llm_graph_params & params) {
++    GGML_UNUSED(params);
++    return fac != nullptr && fac->ne[0] == n_ff;
++}
++
++ggml_tensor * llm_graph_context::build_neuron_mul(
++         ggml_tensor * cur,
++                 int   il) const {
++    const int64_t n_ff_cur = cur->ne[0];
++    auto inp = std::make_unique<llm_graph_input_neuron_mul>(n_ff_cur, il, neuron_steer);
++
++    ggml_tensor * fac = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_ff_cur);
++    ggml_set_input(fac);
++    ggml_set_name(fac, ("neuron_mul_" + std::to_string(il)).c_str());
++    inp->fac = fac;
++    cb(fac, "neuron_mul", il);
++
++    res->add_input(std::move(inp));
++
++    return ggml_mul(ctx0, cur, fac);
++}
++
++void llm_graph_input_neuron_mul_moe::set_input(const llama_ubatch * ubatch) {
++    GGML_UNUSED(ubatch);
++    if (table == nullptr) {
++        return;
++    }
++    const size_t n = (size_t) n_ff * (size_t) n_expert;
++    std::vector<float> ones(n, 1.0f);
++    if (steer != nullptr) {
++        if (const auto * slots = steer->get_mul_moe(il)) {
++            for (const auto & s : *slots) {
++                if (s.expert < 0 || s.expert >= (int32_t) n_expert) {
++                    continue;
++                }
++                if (s.channel < 0 || s.channel >= (int32_t) n_ff) {
++                    continue;
++                }
++                ones[(size_t) s.expert * (size_t) n_ff + (size_t) s.channel] *= s.factor;
++            }
++        }
++    }
++    ggml_backend_tensor_set(table, ones.data(), 0, n * sizeof(float));
++}
++
++bool llm_graph_input_neuron_mul_moe::can_reuse(const llm_graph_params & params) {
++    GGML_UNUSED(params);
++    return table != nullptr && table->ne[0] == n_ff && table->ne[1] == n_expert;
++}
++
++ggml_tensor * llm_graph_context::build_neuron_mul_moe(
++         ggml_tensor * cur,
++         ggml_tensor * ids,
++                 int   il) const {
++    // cur: [n_ff, n_expert_used, n_tokens]; ids selects expert ids into a
++    // [n_ff, n_expert] ones-or-slots table.
++    const int64_t n_ff_cur = cur->ne[0];
++    const int64_t n_exp = model.hparams.n_expert > 0 ? model.hparams.n_expert : 1;
++    auto inp = std::make_unique<llm_graph_input_neuron_mul_moe>(n_ff_cur, n_exp, il, neuron_steer);
++
++    ggml_tensor * tab = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_ff_cur, n_exp);
++    ggml_set_input(tab);
++    ggml_set_name(tab, ("neuron_mul_moe_" + std::to_string(il)).c_str());
++    inp->table = tab;
++    cb(tab, "neuron_mul_moe", il);
++
++    res->add_input(std::move(inp));
++
++    ggml_tensor * scale = ggml_get_rows(ctx0, tab, ids);
++    return ggml_mul(ctx0, cur, scale);
++}
++
++class llm_graph_input_neuron_moe : public llm_graph_input_i {
++public:
++    llm_graph_input_neuron_moe(int64_t n_embd, int64_t n_expert, int il, const llama_neuron_steer * steer)
++        : n_embd(n_embd), n_expert(n_expert), il(il), steer(steer) {}
++    ~llm_graph_input_neuron_moe() override = default;
++
++    void set_input(const llama_ubatch * ubatch) override {
++        GGML_UNUSED(ubatch);
++        if (table == nullptr) {
++            return;
++        }
++        const size_t n = (size_t) n_embd * (size_t) n_expert;
++        std::vector<float> zeros(n, 0.0f);
++        const float * src = zeros.data();
++        if (steer != nullptr) {
++            int32_t got = 0;
++            if (const float * v = steer->get_expert_table(il, &got)) {
++                if (got == (int32_t) n_expert) {
++                    src = v;
++                }
++            }
++        }
++        ggml_backend_tensor_set(table, src, 0, n * sizeof(float));
++    }
++
++    bool can_reuse(const llm_graph_params & params) override {
++        GGML_UNUSED(params);
++        return table != nullptr && table->ne[0] == n_embd && table->ne[1] == n_expert;
++    }
++
++    ggml_tensor * table = nullptr;
++    const int64_t n_embd;
++    const int64_t n_expert;
++    const int     il;
++    const llama_neuron_steer * steer;
++};
++
++class llm_graph_input_neuron_shared : public llm_graph_input_i {
++public:
++    llm_graph_input_neuron_shared(int64_t n_embd, int il, const llama_neuron_steer * steer)
++        : n_embd(n_embd), il(il), steer(steer) {}
++    ~llm_graph_input_neuron_shared() override = default;
++
++    void set_input(const llama_ubatch * ubatch) override {
++        GGML_UNUSED(ubatch);
++        if (vec == nullptr) {
++            return;
++        }
++        std::vector<float> zeros((size_t) n_embd, 0.0f);
++        const float * src = zeros.data();
++        if (steer != nullptr) {
++            if (const float * v = steer->get_shared(il)) {
++                src = v;
++            }
++        }
++        ggml_backend_tensor_set(vec, src, 0, (size_t) n_embd * sizeof(float));
++    }
++
++    bool can_reuse(const llm_graph_params & params) override {
++        GGML_UNUSED(params);
++        return vec != nullptr && vec->ne[0] == n_embd;
++    }
++
++    ggml_tensor * vec = nullptr;
++    const int64_t n_embd;
++    const int     il;
++    const llama_neuron_steer * steer;
++};
++
++ggml_tensor * llm_graph_context::build_neuron_moe_residual(
++         ggml_tensor * experts,
++         ggml_tensor * selected_experts,
++         ggml_tensor * weights,
++             int64_t   n_expert_table,
++                 int   il) const {
++    auto inp = std::make_unique<llm_graph_input_neuron_moe>(n_embd, n_expert_table, il, neuron_steer);
++    ggml_tensor * table = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_expert_table);
++    ggml_set_input(table);
++    ggml_set_name(table, ("neuron_moe_" + std::to_string(il)).c_str());
++    inp->table = table;
++    cb(table, "neuron_moe", il);
++    res->add_input(std::move(inp));
++
++    const int64_t n_tokens_cur = experts->ne[2];
++    ggml_tensor * tab = ggml_reshape_3d(ctx0, table, n_embd, n_expert_table, 1);
++    if (n_tokens_cur > 1) {
++        tab = ggml_repeat_4d(ctx0, tab, n_embd, n_expert_table, n_tokens_cur, 1);
++    }
++    ggml_tensor * gathered = ggml_get_rows(ctx0, tab, selected_experts);
++    ggml_tensor * weighted = ggml_mul(ctx0, gathered, weights);
++    return ggml_add(ctx0, experts, weighted);
++}
++
++ggml_tensor * llm_graph_context::build_neuron_shared_residual(
++         ggml_tensor * cur,
++                 int   il) const {
++    auto inp = std::make_unique<llm_graph_input_neuron_shared>(n_embd, il, neuron_steer);
++    ggml_tensor * vec = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_embd);
++    ggml_set_input(vec);
++    ggml_set_name(vec, ("neuron_shexp_" + std::to_string(il)).c_str());
++    inp->vec = vec;
++    cb(vec, "neuron_shexp", il);
++    res->add_input(std::move(inp));
++
++    return ggml_add(ctx0, cur, vec);
++}
++
+ ggml_tensor * llm_graph_context::build_hadamard_input(
+           ggml_tensor * w,
+           ggml_tensor * cur) const {
+@@ -2465,6 +2701,25 @@ ggml_tensor * llm_graph_context::build_ffn(
+         cb(cur, "ffn_gate_par", il);
+     }
+ 
++    const bool is_trunk_layer =
++        neuron_steer != nullptr &&
++        down != nullptr &&
++        il >= 0 &&
++        (uint32_t) il < hparams.n_layer();
++
++    const bool is_dense_down =
++        is_trunk_layer && (
++            down == model.layers[il].ffn_down ||
++            (arch == LLM_ARCH_T5ENCODER && down == model.layers[il].ffn_down_enc)
++        );
++    const bool is_shexp_down =
++        is_trunk_layer && down == model.layers[il].ffn_down_shexp;
++
++    // Pre-down multiplicative steer (identity ones when unset), scoped to trunk FFN down projections.
++    if (is_dense_down) {
++        cur = build_neuron_mul(cur, il);
++    }
++
+     if (down) {
+         cur = build_lora_mm(down, cur);
+     }
+@@ -2477,6 +2732,15 @@ ggml_tensor * llm_graph_context::build_ffn(
+         cur = ggml_add(ctx0, cur, down_b);
+     }
+ 
++    // Post-down additive residual steer (dense and shared expert; zeros when unset).
++    if (cur->ne[0] == n_embd) {
++        if (is_dense_down) {
++            cur = build_neuron_residual(cur, il);
++        } else if (is_shexp_down) {
++            cur = build_neuron_shared_residual(cur, il);
++        }
++    }
++
+     return cur;
+ }
+ 
+@@ -2864,6 +3128,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+             cur = amax_src1.res;
+         }
+ 
++        // Neuron mul on expert activation before down (match selected expert id).
++        if (neuron_steer != nullptr && down_exps != nullptr &&
++                down_exps->ne[1] == this->n_embd &&
++                il >= 0 && (uint32_t) il < hparams.n_layer() && ids != nullptr) {
++            cur = build_neuron_mul_moe(cur, ids, il);
++        }
++
+         ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, il); // [n_embd, n_expert_used, n_tokens]
+         cb(experts, "ffn_moe_down", il);
+ 
+@@ -2908,6 +3179,42 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         cb(experts, "ffn_moe_weighted", il);
+     }
+ 
++    // Centralized routed-MoE residual steer (zeros when unset).
++    // Guard experts->ne[0] == this->n_embd so latent-space MoE (e.g. kimi-k3/k31) stays unhooked.
++    if (neuron_steer != nullptr && down_exps != nullptr &&
++            experts->ne[0] == this->n_embd &&
++            il >= 0 && (uint32_t) il < hparams.n_layer()) {
++        ggml_tensor * steer_weights = weights;
++        ggml_tensor * down_exps_s = get_weight_scale(down_exps);
++
++        if (weight_before_ffn) {
++            // Edge case 1 (LLM_ARCH_LLAMA4): sigmoid routing weight already scaled the expert
++            // input; use ones so the residual is raw * W_down_e[:, n] without double-weighting.
++            steer_weights = ggml_fill(ctx0,
++                    ggml_new_tensor(ctx0, GGML_TYPE_F32, GGML_MAX_DIMS, weights->ne),
++                    1.0f);
++            cb(steer_weights, "ffn_moe_neuron_ones", il);
++        } else if (arch == LLM_ARCH_GEMMA4 && down_exps_s != nullptr && ggml_nelements(down_exps_s) == n_expert) {
++            // Edge case 2 (LLM_ARCH_GEMMA4): Gemma 4 folds ffn_down_exps scale inside
++            // build_lora_mm_id before experts *= weights; residual must multiply by scale_e * w_e.
++            const int64_t n_tokens_cur = experts->ne[2];
++            ggml_tensor * s = ggml_reshape_3d(ctx0, down_exps_s, 1, n_expert, 1);
++            s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens_cur, 1);
++            s = ggml_get_rows(ctx0, s, selected_experts);
++            steer_weights = ggml_mul(ctx0, weights, s);
++        }
++
++        // Edge case 3 (LLM_ARCH_ZAYA1): router counts one skip class beyond down_exps;
++        // size host table to down_exps->ne[2].
++        int64_t n_steer_expert = n_expert;
++        if (arch == LLM_ARCH_ZAYA1) {
++            n_steer_expert = down_exps->ne[2];
++        }
++
++        experts = build_neuron_moe_residual(experts, selected_experts, steer_weights, n_steer_expert, il);
++        cb(experts, "ffn_moe_neuron", il);
++    }
++
+     ggml_build_forward_expand(gf, experts);
+ 
+     ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 386af37..52d9aeb 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -22,6 +22,7 @@ struct llama_layer;
+ struct llama_model;
+ struct llama_prec_policy;
+ struct llama_hadamard;
++struct llama_neuron_steer;
+ 
+ class llama_moe_cache;
+ struct llama_weight_scales;
+@@ -908,6 +909,58 @@ public:
+     const llama_memory_hybrid_iswa_context * mctx;
+ };
+ 
++// Dense residual steer: one F32[n_embd] input per layer, filled from
++// llama_neuron_steer (zeros when unset). Topology is stable across requests.
++class llm_graph_input_neuron_steer : public llm_graph_input_i {
++public:
++    llm_graph_input_neuron_steer(int64_t n_embd, int il, const llama_neuron_steer * steer)
++        : n_embd(n_embd), il(il), steer(steer) {}
++    virtual ~llm_graph_input_neuron_steer() = default;
++
++    void set_input(const llama_ubatch * ubatch) override;
++
++    bool can_reuse(const llm_graph_params & params) override;
++
++    ggml_tensor * vec = nullptr; // F32 [n_embd]
++
++    const int64_t n_embd = 0;
++    const int     il     = 0;
++    const llama_neuron_steer * steer = nullptr;
++};
++
++// Dense pre-down mul factors. Empty host state → ones (identity), never zeros.
++class llm_graph_input_neuron_mul : public llm_graph_input_i {
++public:
++    llm_graph_input_neuron_mul(int64_t n_ff, int il, const llama_neuron_steer * steer)
++        : n_ff(n_ff), il(il), steer(steer) {}
++    virtual ~llm_graph_input_neuron_mul() = default;
++
++    void set_input(const llama_ubatch * ubatch) override;
++    bool can_reuse(const llm_graph_params & params) override;
++
++    ggml_tensor * fac = nullptr;
++    const int64_t n_ff;
++    const int     il;
++    const llama_neuron_steer * steer = nullptr;
++};
++
++// MoE pre-down mul table [n_ff, n_expert]; empty host state → ones.
++class llm_graph_input_neuron_mul_moe : public llm_graph_input_i {
++public:
++    llm_graph_input_neuron_mul_moe(int64_t n_ff, int64_t n_expert, int il, const llama_neuron_steer * steer)
++        : n_ff(n_ff), n_expert(n_expert), il(il), steer(steer) {}
++    virtual ~llm_graph_input_neuron_mul_moe() = default;
++
++    void set_input(const llama_ubatch * ubatch) override;
++    bool can_reuse(const llm_graph_params & params) override;
++
++    ggml_tensor * table = nullptr;
++    const int64_t n_ff;
++    const int64_t n_expert;
++    const int     il;
++    const llama_neuron_steer * steer = nullptr;
++};
++
+ class llm_graph_input_sampling : public llm_graph_input_i {
+ public:
+     llm_graph_input_sampling(std::map<llama_seq_id, llama_sampler *> samplers) :
+@@ -952,6 +1005,7 @@ struct llm_graph_params {
+     const llama_memory_context_i * mctx;
+     const llama_cross            * cross;
+     const llama_moe_cache        * moe_cache;
++    const llama_neuron_steer     * neuron_steer = nullptr;
+ 
+     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
+     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
+@@ -1229,6 +1283,7 @@ struct llm_graph_context {
+     const llama_memory_context_i * mctx;
+     const llama_cross            * cross;
+     const llama_moe_cache        * moe_cache;
++    const llama_neuron_steer     * neuron_steer;
+ 
+     const llama_hadamard * hdmd;
+ 
+@@ -1270,6 +1325,36 @@ struct llm_graph_context {
+              ggml_tensor * cur,
+                      int   il) const;
+ 
++    // Add a host-filled residual after dense FFN (zeros when unset).
++    ggml_tensor * build_neuron_residual(
++             ggml_tensor * cur,
++                     int   il) const;
++
++    // Add a host-filled residual after shared-expert FFN (zeros when unset).
++    ggml_tensor * build_neuron_shared_residual(
++             ggml_tensor * cur,
++                     int   il) const;
++
++    // Routed MoE residual: gather expert table by selected_experts, multiply by
++    // weights, add onto experts.
++    ggml_tensor * build_neuron_moe_residual(
++             ggml_tensor * experts,
++             ggml_tensor * selected_experts,
++             ggml_tensor * weights,
++                 int64_t   n_expert,
++                     int   il) const;
++
++    // Scale pre-down activation by per-channel mul factors (default ones).
++    ggml_tensor * build_neuron_mul(
++             ggml_tensor * cur,
++                     int   il) const;
++
++    // Scale MoE pre-down activation via Rows(ones-or-slots, ids).
++    ggml_tensor * build_neuron_mul_moe(
++             ggml_tensor * cur,
++             ggml_tensor * ids,
++                     int   il) const;
++
+     // apply the activation-side transform of a Hadamard-folded weight, if any
+     ggml_tensor * build_hadamard_input(
+               ggml_tensor * w,
+diff --git a/src/llama-neuron-steer.h b/src/llama-neuron-steer.h
+new file mode 100644
+index 0000000..ecda65a
+--- /dev/null
++++ b/src/llama-neuron-steer.h
+@@ -0,0 +1,176 @@
++#pragma once
++
++#include <cstdint>
++#include <vector>
++
++// Host-side residual vectors and pre-down mul factors for centralized neuron steer.
++// Dense layers[il] empty means zeros for that layer.
++// MoE expert_tables[il] is n_embd * n_expert (column-major per expert); empty means zeros.
++// shared[il] is the shared-expert residual (n_embd); empty means zeros.
++// mul_dense[il] is F32[n_ff] factors (empty → ones at set_input time).
++// mul_moe[il] holds up to MUL_MOE_SLOTS (expert, channel, factor) triples per layer.
++struct llama_neuron_steer {
++    int32_t n_embd = 0;
++    std::vector<std::vector<float>> layers;
++    std::vector<std::vector<float>> expert_tables;
++    std::vector<int32_t>            expert_counts;
++    std::vector<std::vector<float>> shared;
++
++    // Dense mul: per-layer F32[n_ff] factors (empty → ones at set_input time).
++    int32_t n_ff = 0;
++    std::vector<std::vector<float>> mul_dense;
++
++    // MoE mul: up to 8 (expert, channel, factor) triples per layer.
++    static constexpr int MUL_MOE_SLOTS = 8;
++    struct mul_moe_slot { int32_t expert; int32_t channel; float factor; };
++    std::vector<std::vector<mul_moe_slot>> mul_moe;
++
++    void clear() {
++        for (auto & l : layers) {
++            l.clear();
++        }
++        for (auto & l : expert_tables) {
++            l.clear();
++        }
++        for (auto & l : shared) {
++            l.clear();
++        }
++        for (auto & l : mul_dense) {
++            l.clear();
++        }
++        for (auto & l : mul_moe) {
++            l.clear();
++        }
++    }
++
++    void ensure(int32_t n_layer, int32_t n_embd_in) {
++        n_embd = n_embd_in;
++        if ((int32_t) layers.size() != n_layer) {
++            layers.assign((size_t) n_layer, {});
++        }
++        if ((int32_t) expert_tables.size() != n_layer) {
++            expert_tables.assign((size_t) n_layer, {});
++            expert_counts.assign((size_t) n_layer, 0);
++        }
++        if ((int32_t) shared.size() != n_layer) {
++            shared.assign((size_t) n_layer, {});
++        }
++        if ((int32_t) mul_dense.size() != n_layer) {
++            mul_dense.assign((size_t) n_layer, {});
++        }
++        if ((int32_t) mul_moe.size() != n_layer) {
++            mul_moe.assign((size_t) n_layer, {});
++        }
++    }
++
++    void set(int32_t il, const float * data, int32_t n) {
++        if (il < 0 || il >= (int32_t) layers.size() || n != n_embd || data == nullptr) {
++            return;
++        }
++        layers[(size_t) il].assign(data, data + n);
++    }
++
++    void set_expert(int32_t il, int32_t expert, const float * data, int32_t n, int32_t n_expert) {
++        if (il < 0 || il >= (int32_t) expert_tables.size() || n != n_embd || data == nullptr || n_expert <= 0) {
++            return;
++        }
++        if (expert < 0 || expert >= n_expert) {
++            return;
++        }
++        auto & table = expert_tables[(size_t) il];
++        if ((int32_t) table.size() != n_embd * n_expert) {
++            table.assign((size_t) n_embd * (size_t) n_expert, 0.0f);
++            expert_counts[(size_t) il] = n_expert;
++        }
++        float * dst = table.data() + (size_t) expert * (size_t) n_embd;
++        for (int32_t i = 0; i < n; ++i) {
++            dst[i] += data[i];
++        }
++    }
++
++    void set_shared(int32_t il, const float * data, int32_t n) {
++        if (il < 0 || il >= (int32_t) shared.size() || n != n_embd || data == nullptr) {
++            return;
++        }
++        auto & row = shared[(size_t) il];
++        if (row.empty()) {
++            row.assign(data, data + n);
++            return;
++        }
++        for (int32_t i = 0; i < n; ++i) {
++            row[(size_t) i] += data[i];
++        }
++    }
++
++    const float * get(int32_t il) const {
++        if (il < 0 || il >= (int32_t) layers.size() || layers[(size_t) il].empty()) {
++            return nullptr;
++        }
++        return layers[(size_t) il].data();
++    }
++
++    const float * get_expert_table(int32_t il, int32_t * n_expert_out) const {
++        if (n_expert_out) {
++            *n_expert_out = 0;
++        }
++        if (il < 0 || il >= (int32_t) expert_tables.size() || expert_tables[(size_t) il].empty()) {
++            return nullptr;
++        }
++        if (n_expert_out) {
++            *n_expert_out = expert_counts[(size_t) il];
++        }
++        return expert_tables[(size_t) il].data();
++    }
++
++    const float * get_shared(int32_t il) const {
++        if (il < 0 || il >= (int32_t) shared.size() || shared[(size_t) il].empty()) {
++            return nullptr;
++        }
++        return shared[(size_t) il].data();
++    }
++
++    void set_mul_dense(int32_t il, const float * data, int32_t n) {
++        if (il < 0 || il >= (int32_t) mul_dense.size() || data == nullptr || n <= 0) {
++            return;
++        }
++        n_ff = n;
++        mul_dense[(size_t) il].assign(data, data + n);
++    }
++
++    const float * get_mul_dense(int32_t il, int32_t * n_ff_out) const {
++        if (n_ff_out) {
++            *n_ff_out = 0;
++        }
++        if (il < 0 || il >= (int32_t) mul_dense.size() || mul_dense[(size_t) il].empty()) {
++            return nullptr;
++        }
++        if (n_ff_out) {
++            *n_ff_out = (int32_t) mul_dense[(size_t) il].size();
++        }
++        return mul_dense[(size_t) il].data();
++    }
++
++    void set_mul_moe(int32_t il, int32_t expert, int32_t channel, float factor) {
++        if (il < 0 || il >= (int32_t) mul_moe.size()) {
++            return;
++        }
++        auto & slots = mul_moe[(size_t) il];
++        for (auto & s : slots) {
++            if (s.expert == expert && s.channel == channel) {
++                s.factor *= factor;
++                return;
++            }
++        }
++        if ((int) slots.size() >= MUL_MOE_SLOTS) {
++            return;
++        }
++        slots.push_back({expert, channel, factor});
++    }
++
++    const std::vector<mul_moe_slot> * get_mul_moe(int32_t il) const {
++        if (il < 0 || il >= (int32_t) mul_moe.size() || mul_moe[(size_t) il].empty()) {
++            return nullptr;
++        }
++        return &mul_moe[(size_t) il];
++    }
++};
+diff --git a/src/models/apertus.cpp b/src/models/apertus.cpp
+index c8276af..c568757 100644
+--- a/src/models/apertus.cpp
++++ b/src/models/apertus.cpp
+@@ -143,6 +143,7 @@ llama_model_apertus::graph::graph(const llm_graph_params & params) : llm_graph_c
+             // Down projection
+             cur = build_lora_mm(model.layers[il].ffn_down, activated);
+             cb(cur, "ffn_down", il);
++            cur = build_neuron_residual(cur, il);
+         }
+ 
+         cur = ggml_add(ctx0, cur, ffn_inp);
+diff --git a/src/models/bitnet.cpp b/src/models/bitnet.cpp
+index 5c2145a..f1a1436 100644
+--- a/src/models/bitnet.cpp
++++ b/src/models/bitnet.cpp
+@@ -123,6 +123,7 @@ llama_model_bitnet::graph::graph(const llm_graph_params & params) : llm_graph_co
+ 
+         cur = build_lora_mm(model.layers[il].ffn_down, cur);
+         cb(cur, "ffn_down", il);
++        cur = build_neuron_residual(cur, il);
+ 
+         cur = ggml_add(ctx0, cur, ffn_inp);
+         cb(cur, "l_out", il);
+diff --git a/src/models/gemma3n.cpp b/src/models/gemma3n.cpp
+index e6b8992..b2866e9 100644
+--- a/src/models/gemma3n.cpp
++++ b/src/models/gemma3n.cpp
+@@ -227,8 +227,13 @@ llama_model_gemma3n::graph::graph(const llm_graph_params & params) :
+             gate_proj = ggml_gelu(ctx0, gate_proj);
+ 
+             cur = ggml_mul(ctx0, up_proj, gate_proj);
++            // Neuron mul: scale pre-down GeGLU activation (ones when unset).
++            cur = build_neuron_mul(cur, il);
+             cur = build_lora_mm(model.layers[il].ffn_down, cur);
+             cb(cur, "ffn_out", il);
++
++            // Dense residual steer before post_ffw_norm.
++            cur = build_neuron_residual(cur, il);
+         }
+         cur = build_norm(cur, model.layers[il].ffn_post_norm, NULL, LLM_NORM_RMS, -1);
+         cb(cur, "ffn_post_norm", il);
+diff --git a/src/models/kimi-k3.cpp b/src/models/kimi-k3.cpp
+index 882c458..5aa5854 100644
+--- a/src/models/kimi-k3.cpp
++++ b/src/models/kimi-k3.cpp
+@@ -317,6 +317,7 @@ llama_model_kimi_k3::graph::graph(const llm_graph_params & params) :
+             cur = kimi_k3_situ(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
+             cur = build_lora_mm(layer.ffn_down, cur);
+             cb(cur, "ffn_out", il);
++            cur = build_neuron_residual(cur, il);
+         } else {
+             cur = build_latent_moe(cur, layer, n_embd_latent, il);
+         }
+@@ -564,6 +565,7 @@ ggml_tensor * llama_model_kimi_k3::graph::build_latent_moe(
+         ggml_tensor * sh = kimi_k3_situ(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
+         sh = build_lora_mm(layer.ffn_down_shexp, sh);
+         cb(sh, "ffn_shexp", il);
++        sh = build_neuron_shared_residual(sh, il);
+         moe_out = ggml_add(ctx0, moe_out, sh);
+     }
+ 
+diff --git a/src/models/kimi-k31.cpp b/src/models/kimi-k31.cpp
+index 553190e..408db28 100644
+--- a/src/models/kimi-k31.cpp
++++ b/src/models/kimi-k31.cpp
+@@ -364,6 +364,7 @@ llama_model_kimi_k31::graph::graph(const llm_graph_params & params) :
+             cur = kimi_k31_situ(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
+             cur = build_lora_mm(layer.ffn_down, cur);
+             cb(cur, "ffn_out", il);
++            cur = build_neuron_residual(cur, il);
+         } else {
+             cur = build_latent_moe(cur, layer, n_embd_latent, il);
+         }
+@@ -694,6 +695,7 @@ ggml_tensor * llama_model_kimi_k31::graph::build_latent_moe(
+         ggml_tensor * sh = kimi_k31_situ(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
+         sh = build_lora_mm(layer.ffn_down_shexp, sh);
+         cb(sh, "ffn_shexp", il);
++        sh = build_neuron_shared_residual(sh, il);
+         moe_out = ggml_add(ctx0, moe_out, sh);
+     }
+ 
+diff --git a/src/models/mamba.cpp b/src/models/mamba.cpp
+index c3d7244..b5123ad 100644
+--- a/src/models/mamba.cpp
++++ b/src/models/mamba.cpp
+@@ -105,6 +105,7 @@ llama_model_mamba::graph::graph(const llm_graph_params & params) : llm_build_mam
+         } else {
+             cur = build_mamba_layer(rs_inp, cur, ubatch, il);
+         }
++        cur = build_neuron_residual(cur, il);
+ 
+         if (il == n_layer - 1 && inp_out_ids) {
+             cur  = ggml_get_rows(ctx0, cur, inp_out_ids);
+diff --git a/src/models/models.h b/src/models/models.h
+index d5e4149..dcd3ff9 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -137,7 +137,8 @@ struct llm_build_rwkv6_base : public llm_graph_context {
+     ggml_tensor * build_rwkv6_channel_mix(const llama_layer * layer,
+                                           ggml_tensor *       cur,
+                                           ggml_tensor *       x_prev,
+-                                          llm_arch            arch) const;
++                                          llm_arch            arch,
++                                          int                 il) const;
+ 
+     ggml_tensor * build_rwkv6_time_mix(llm_graph_input_rs * inp,
+                                        ggml_tensor *        cur,
+diff --git a/src/models/nemotron-h.cpp b/src/models/nemotron-h.cpp
+index 7c040f7..b7223fe 100644
+--- a/src/models/nemotron-h.cpp
++++ b/src/models/nemotron-h.cpp
+@@ -231,6 +231,8 @@ llama_model_nemotron_h::graph::graph(const llm_graph_params & params) :
+         if (hparams.is_recr(il)) {
+             // ssm layer //
+             cur = build_mamba2_layer(inp->get_recr(), cur, ubatch, il);
++            // Recurrent layers have no ffn_down. The address is ssm_out.
++            cur = build_neuron_residual(cur, il);
+         } else if (hparams.n_ff(il) == 0) {
+             // attention layer //
+             cur = build_attention_layer(cur, inp->get_attn(), n_embd_head, il);
+diff --git a/src/models/ricursive.cpp b/src/models/ricursive.cpp
+index 9c7774a..8d428f0 100644
+--- a/src/models/ricursive.cpp
++++ b/src/models/ricursive.cpp
+@@ -210,6 +210,7 @@ llama_model_ricursive::graph::graph(const llm_graph_params & params) : llm_graph
+             cb(cur, "ffn_swiglu", il);
+             cur = build_lora_mm(layer.ffn_down, cur);
+             cb(cur, "ffn_out", il);
++            cur = build_neuron_residual(cur, il);
+         }
+ 
+         cur = build_norm(cur, layer.ffn_post_norm, NULL, LLM_NORM_RMS, il);
+diff --git a/src/models/rwkv6-base.cpp b/src/models/rwkv6-base.cpp
+index 7eb917d..8aff8c3 100644
+--- a/src/models/rwkv6-base.cpp
++++ b/src/models/rwkv6-base.cpp
+@@ -8,7 +8,8 @@ llm_build_rwkv6_base::llm_build_rwkv6_base(const llm_graph_params & params) :
+ ggml_tensor * llm_build_rwkv6_base::build_rwkv6_channel_mix(const llama_layer * layer,
+                                                             ggml_tensor *       cur,
+                                                             ggml_tensor *       x_prev,
+-                                                            llm_arch            arch) const {
++                                                            llm_arch            arch,
++                                                            int                 il) const {
+     ggml_tensor * sx = ggml_sub(ctx0, x_prev, cur);
+     switch (arch) {
+         case LLM_ARCH_RWKV6:
+@@ -18,7 +19,9 @@ ggml_tensor * llm_build_rwkv6_base::build_rwkv6_channel_mix(const llama_layer *
+ 
+                 ggml_tensor * r = ggml_sigmoid(ctx0, build_lora_mm(layer->channel_mix_receptance, xr));
+                 ggml_tensor * k = ggml_sqr(ctx0, ggml_relu(ctx0, build_lora_mm(layer->channel_mix_key, xk)));
+-                cur             = ggml_mul(ctx0, r, build_lora_mm(layer->channel_mix_value, k));
++                ggml_tensor * v = build_lora_mm(layer->channel_mix_value, k);
++                v               = build_neuron_residual(v, il);
++                cur             = ggml_mul(ctx0, r, v);
+             }
+             break;
+         default:
+diff --git a/src/models/rwkv6.cpp b/src/models/rwkv6.cpp
+index 2a6ac37..234925e 100644
+--- a/src/models/rwkv6.cpp
++++ b/src/models/rwkv6.cpp
+@@ -160,7 +160,7 @@ llama_model_rwkv6::graph::graph(const llm_graph_params & params) :
+             x_prev   = ggml_get_rows(ctx0, x_prev, inp_out_ids);
+             cur      = ggml_get_rows(ctx0, cur, inp_out_ids);
+         }
+-        cur = build_rwkv6_channel_mix(layer, ffn_norm, x_prev, LLM_ARCH_RWKV6);
++        cur = build_rwkv6_channel_mix(layer, ffn_norm, x_prev, LLM_ARCH_RWKV6, il);
+         cur = ggml_add(ctx0, cur, ffn_inp);
+ 
+         if (hparams.rescale_every_n_layers != 0 && (il + 1) % hparams.rescale_every_n_layers == 0) {
+diff --git a/src/models/rwkv7.cpp b/src/models/rwkv7.cpp
+index e630a69..6a093a1 100644
+--- a/src/models/rwkv7.cpp
++++ b/src/models/rwkv7.cpp
+@@ -190,6 +190,7 @@ llama_model_rwkv7::graph::graph(const llm_graph_params & params) :
+             x_prev   = ggml_get_rows(ctx0, x_prev, inp_out_ids);
+         }
+         cur = build_rwkv7_channel_mix(layer, ffn_norm, x_prev, LLM_ARCH_RWKV7);
++        cur = build_neuron_residual(cur, il);
+         cur = ggml_add(ctx0, cur, ffn_inp);
+ 
+         cur = build_cvec(cur, il);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 3548fb3..f620616 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -618,6 +618,10 @@ struct server_slot {
+             if (!lora_get_enabled_ids(prompt.lora).empty()) {
+                 return;
+             }
++            // Steered residuals change the KV; keep them out of the warm disk.
++            if (prompt.neuron_steer_hash != 0) {
++                return;
++            }
+             if (saved == nullptr && prompt_cache.contains(prompt)) {
+                 return;
+             }
+@@ -707,8 +711,8 @@ struct server_slot {
+         return true;
+     }
+ 
+-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
+-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
++    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, uint64_t neuron_steer_hash_new = 0) {
++        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx, neuron_steer_hash_new);
+         if (!res) {
+             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
+         } else if (prompt.logits_hash != 0 && prompt.logits_n == (int32_t) prompt.tokens.size() && !prompt.logits.empty()) {
+@@ -965,9 +969,13 @@ struct server_slot {
+             return false;
+         }
+ 
++        const uint64_t hash_a = task->params.neuron_steer_hash;
++        const uint64_t hash_b = other_slot.task->params.neuron_steer_hash;
++
+         return task->type == other_slot.task->type
+             && inp_embd.size() == other_slot.inp_embd.size()
+-            && are_lora_equal(lora, other_slot.lora);
++            && are_lora_equal(lora, other_slot.lora)
++            && hash_a == hash_b;
+     }
+ 
+     // returns -1 if the generation is limitless
+@@ -2784,7 +2792,7 @@ private:
+ 
+         const auto lora = get_task_lora(task);
+ 
+-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
++        if (!slot.prompt_load(*prompt_cache, task.tokens, lora, task.params.neuron_steer_hash)) {
+             slot.prompt_clear();
+ 
+             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
+@@ -2794,7 +2802,7 @@ private:
+ 
+                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
+ 
+-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
++                if (!slot.prompt_load(*prompt_cache, task.tokens, lora, task.params.neuron_steer_hash)) {
+                     slot.prompt_clear();
+                 }
+             }
+@@ -2870,7 +2878,14 @@ private:
+                 SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
+             }
+         }
++        if (slot.prompt.neuron_steer_hash != task.params.neuron_steer_hash) {
++            SLT_TRC(slot, "clearing cache for neuron steer change. hash %" PRIu64 " -> %" PRIu64 "\n",
++                    slot.prompt.neuron_steer_hash, task.params.neuron_steer_hash);
++            // Drop the KV too: prompt.clear() alone leaves an unsteered prefix in place.
++            slot.prompt_clear();
++        }
+         slot.lora = task_loras;
++        slot.prompt.neuron_steer_hash = task.params.neuron_steer_hash;
+ 
+         // if using alora, make sure it's only a single one requested and active
+         size_t alora_invocation_start = task.tokens.size();
+@@ -5025,7 +5040,31 @@ private:
+                 slot_batched->lora[alora_disabled_id].scale = alora_scale;
+             }
+ 
++            // Dense / MoE residual steer: always clear then set so a steered
++            // batch cannot leave its vector for the next unsteered batch.
++            llama_clear_neuron_residuals(ctx_tgt);
++            if (slot_batched->task) {
++                for (const auto & kv : slot_batched->task->params.neuron_residuals) {
++                    if (kv.second.empty()) {
++                        continue;
++                    }
++                    llama_set_neuron_residual(ctx_tgt, kv.first, kv.second.data(), (int32_t) kv.second.size());
++                }
++                for (const auto & layer_kv : slot_batched->task->params.neuron_expert_residuals) {
++                    for (const auto & exp_kv : layer_kv.second) {
++                        if (exp_kv.second.empty()) {
++                            continue;
++                        }
++                        llama_set_neuron_expert_residual(
++                            ctx_tgt, layer_kv.first, exp_kv.first,
++                            exp_kv.second.data(), (int32_t) exp_kv.second.size());
++                    }
++                }
++            }
++
+             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
++        } else {
++            llama_clear_neuron_residuals(ctx_tgt);
+         }
+ 
+         int32_t off_next = 0;
+diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
+index 16eeaac..5d38636 100644
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -558,6 +558,69 @@ task_params eval_llama_cmpl_schema(
+         f->eval(ctx, data);
+     }
+ 
++    // Dense residual steer (optional). Keys are layer indexes as strings.
++    if (data.contains("neuron_residuals") && data.at("neuron_residuals").is_object()) {
++        for (auto it = data.at("neuron_residuals").begin(); it != data.at("neuron_residuals").end(); ++it) {
++            int layer = -1;
++            try {
++                layer = std::stoi(it.key());
++            } catch (...) {
++                continue;
++            }
++            if (layer < 0 || !it.value().is_array()) {
++                continue;
++            }
++            std::vector<float> vec;
++            vec.reserve(it.value().size());
++            for (const auto & v : it.value()) {
++                if (v.is_number()) {
++                    vec.push_back(v.get<float>());
++                }
++            }
++            if (!vec.empty()) {
++                params.neuron_residuals[layer] = std::move(vec);
++            }
++        }
++    }
++    // MoE residual steer: layer → expert → vector. Expert "-1" is shared.
++    if (data.contains("neuron_expert_residuals") && data.at("neuron_expert_residuals").is_object()) {
++        for (auto lit = data.at("neuron_expert_residuals").begin(); lit != data.at("neuron_expert_residuals").end(); ++lit) {
++            int layer = -1;
++            try {
++                layer = std::stoi(lit.key());
++            } catch (...) {
++                continue;
++            }
++            if (!lit.value().is_object()) {
++                continue;
++            }
++            for (auto eit = lit.value().begin(); eit != lit.value().end(); ++eit) {
++                int expert = 0;
++                try {
++                    expert = std::stoi(eit.key());
++                } catch (...) {
++                    continue;
++                }
++                if (!eit.value().is_array()) {
++                    continue;
++                }
++                std::vector<float> vec;
++                vec.reserve(eit.value().size());
++                for (const auto & v : eit.value()) {
++                    if (v.is_number()) {
++                        vec.push_back(v.get<float>());
++                    }
++                }
++                if (!vec.empty()) {
++                    params.neuron_expert_residuals[layer][expert] = std::move(vec);
++                }
++            }
++        }
++    }
++    if (data.contains("neuron_steer_hash") && data.at("neuron_steer_hash").is_number()) {
++        params.neuron_steer_hash = data.at("neuron_steer_hash").get<uint64_t>();
++    }
++
+     // debugging
+     {
+         auto budget = params.sampling.reasoning_budget_tokens;
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 595a635..1e56a7b 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -326,6 +326,9 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+         stats.n_skips_lora++;
+         return false;
+     }
++    if (state.prompt.neuron_steer_hash != 0) {
++        return false;
++    }
+     if (tokens.size() < (size_t) min_tokens) {
+         stats.n_skips_min_tokens++;
+         return false;
+@@ -666,7 +669,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+     for (auto it = states.begin(); it != states.end(); ++it) {
+         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+ 
+-        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
++        if (cur_lcp_len == (int) prompt.tokens.size()
++                && are_lora_equal(it->prompt.lora, prompt.lora)
++                && it->prompt.neuron_steer_hash == prompt.neuron_steer_hash) {
+             // Saving it again is a use. The budget drops a prompt that has
+             // been sitting unused, not this one.
+             SRV_TRC("%s", " - prompt is already in the cache, keeping it as the newest\n");
+@@ -700,7 +705,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+     }
+     const llama_tokens & new_toks = prompt.tokens.get_tokens();
+     for (auto it = states.begin(); it != states.end();) {
+-        if (!are_lora_equal(it->prompt.lora, prompt.lora)) {
++        if (!are_lora_equal(it->prompt.lora, prompt.lora)
++                || it->prompt.neuron_steer_hash != prompt.neuron_steer_hash) {
+             ++it;
+             continue;
+         }
+@@ -781,16 +787,20 @@ void server_prompt_cache::pop_oldest() {
+ bool server_prompt_cache::contains(const server_prompt & prompt) const {
+     for (const auto & state : states) {
+         const int len = state.prompt.tokens.get_common_prefix(prompt.tokens);
+-        if (len == (int) prompt.tokens.size() && are_lora_equal(state.prompt.lora, prompt.lora)) {
++        if (len == (int) prompt.tokens.size()
++                && are_lora_equal(state.prompt.lora, prompt.lora)
++                && state.prompt.neuron_steer_hash == prompt.neuron_steer_hash) {
+             return true;
+         }
+     }
+     return false;
+ }
+ 
+-std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const {
+-    // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
+-    const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
++std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best, uint64_t neuron_steer_hash_new) const {
++    // a prompt made with another lora config or neuron steer hash is cleared before the new one starts, so it counts as empty
++    const bool is_empty = prompt.tokens.empty()
++        || lora_should_clear_cache(prompt.lora, lora_new)
++        || prompt.neuron_steer_hash != neuron_steer_hash_new;
+ 
+     lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
+ 
+@@ -815,6 +825,10 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
+             SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
+             continue;
+         }
++        if (it->prompt.neuron_steer_hash != neuron_steer_hash_new) {
++            SRV_TRC("   - prompt with length %7zu, skipping, other neuron steer hash\n", it->prompt.tokens.size());
++            continue;
++        }
+ 
+         const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
+ 
+@@ -851,26 +865,27 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
+     return it_best;
+ }
+ 
+-bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const {
++bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot, uint64_t neuron_steer_hash_new) const {
+     int lcp = 0;
+     float f_keep = -1.0f;
+-    if (find_better(prompt, tokens_new, lora_new, lcp, f_keep) != states.cend()) {
++    if (find_better(prompt, tokens_new, lora_new, lcp, f_keep, neuron_steer_hash_new) != states.cend()) {
+         return true;
+     }
+ 
+-    return disk && !lora_should_clear_cache(disk->lora, lora_new) && disk->has_better(tokens_new, lcp, n_ctx_slot, f_keep);
++    return neuron_steer_hash_new == 0 && disk && !lora_should_clear_cache(disk->lora, lora_new) && disk->has_better(tokens_new, lcp, n_ctx_slot, f_keep);
+ }
+ 
+-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
++bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, uint64_t neuron_steer_hash_new) {
+     int lcp_best = 0;
+     float f_keep_best = -1.0f;
+-    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
++    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best, neuron_steer_hash_new);
+ 
+-    if (disk && !lora_should_clear_cache(disk->lora, lora_new)) {
++    if (neuron_steer_hash_new == 0 && disk && !lora_should_clear_cache(disk->lora, lora_new)) {
+         server_prompt_cache_state state;
+         if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, f_keep_best)) {
+             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
+             state.prompt.lora = disk->lora;
++            state.prompt.neuron_steer_hash = 0;
+             lcp_best = state.prompt.tokens.get_common_prefix(tokens_new);
+             states.push_back(std::move(state));
+             it_found = std::prev(states.cend());
+@@ -884,7 +899,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+             const double per = it_found->prefill_s > 0.0 ? it_found->prefill_s : cost.token_s;
+             best_gain = llama_warm_gain(lcp_best, per, it_found->data.size(), cost.restore());
+         } else {
+-            const bool slot_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
++            const bool slot_empty = prompt.tokens.empty()
++                || lora_should_clear_cache(prompt.lora, lora_new)
++                || prompt.neuron_steer_hash != neuron_steer_hash_new;
+             const int slot_lcp = slot_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
+             if (!slot_empty && slot_lcp > 0) {
+                 best_gain = (double) slot_lcp * cost.token_s;
+@@ -894,14 +911,19 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+ 
+ 
+     // a disk entry is used only when it keeps more of the cached prompt than the RAM hit
+-    if (warm && !tokens_new.has_mtmd && !tokens_new.empty() && lora_get_enabled_ids(lora_new).empty()) {
++    // Warm disk only stores unsteered states; a steered request must not restore one.
++    if (warm && !tokens_new.has_mtmd && !tokens_new.empty()
++            && lora_get_enabled_ids(lora_new).empty()
++            && neuron_steer_hash_new == 0) {
+         float warm_keep = -1.0f;
+         float warm_sim  = 0.0f;
+         if (it_found != states.cend()) {
+             warm_keep = float(lcp_best) / it_found->prompt.tokens.size();
+             warm_sim  = float(lcp_best) / tokens_new.size();
+         } else {
+-            const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
++            const bool is_empty = prompt.tokens.empty()
++                || lora_should_clear_cache(prompt.lora, lora_new)
++                || prompt.neuron_steer_hash != neuron_steer_hash_new;
+             const int lcp0 = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
+             warm_keep = is_empty ? -1.0f : float(lcp0) / prompt.tokens.size();
+             warm_sim  = float(lcp0) / tokens_new.size();
+@@ -963,6 +985,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+                     server_tokens(toks, false),
+                     std::move(ckpts),
+                     lora_new,
++                    /* neuron_steer_hash */ 0,
+                     -1,
+                     -1,
+                     std::move(entry->logits),
+@@ -1165,11 +1188,15 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+                 continue;
+             }
+ 
+-            // the task would clear this slot, its state cannot be reused with another lora config
++            // the task would clear this slot, its state cannot be reused with another lora config or neuron steer hash
+             if (lora_should_clear_cache(slot.prompt->lora, lora)) {
+                 SLT_TRC(slot, "%s", " - skipping, other lora config\n");
+                 continue;
+             }
++            if (slot.prompt->neuron_steer_hash != task.params.neuron_steer_hash) {
++                SLT_TRC(slot, "%s", " - skipping, other neuron steer hash\n");
++                continue;
++            }
+ 
+             // fraction of the Longest Common Prefix length with respect to the input prompt length
+             const size_t lcp_len = tokens.get_common_prefix(task.tokens);
+@@ -1226,7 +1253,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+ 
+     // the checks above only tell if the outgoing state is worth saving
+     // the cache can still hold a better start for this task, so ask it
+-    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx);
++    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx, task.params.neuron_steer_hash);
+ 
+     return { ret->id, update_cache };
+ }
+@@ -1251,6 +1278,9 @@ server_slot_donor server_slot_sched::select_donor(const std::vector<server_slot_
+         if (!slot.can_donate || !slot.is_processing || slot.task == nullptr || slot.id == id_slot) {
+             continue;
+         }
++        if (slot.task->params.neuron_steer_hash != task.params.neuron_steer_hash) {
++            continue;
++        }
+ 
+         // what the slot has now, and what it has once its prompt is processed
+         const int32_t n_done = slot.prompt->get_shareable_prefix(task.tokens, donor_exact);
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index 020d045..de34819 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -33,6 +33,9 @@ struct server_prompt {
+     // TODO: slot files do not store it
+     std::vector<common_adapter_lora_info> lora;
+ 
++    // Residual steer fingerprint. A different hash must not resume this prompt.
++    uint64_t neuron_steer_hash = 0;
++
+     // tokens before the first user message (the system prompt), -1 if not known
+     // the disk cache keeps a checkpoint there, other prompts with the same system prompt can use it
+     int32_t n_system = -1;
+@@ -48,6 +51,7 @@ struct server_prompt {
+     void clear() {
+         tokens.clear();
+         checkpoints.clear();
++        neuron_steer_hash = 0;
+         n_system = -1;
+         last_user_pos = -1;
+         logits.clear();
+@@ -65,6 +69,7 @@ struct server_prompt {
+             tokens.clone(),
+             checkpoints,
+             lora,
++            neuron_steer_hash,
+             n_system,
+             last_user_pos,
+             logits,
+@@ -228,14 +233,15 @@ struct server_prompt_cache {
+     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
+     // lcp: the common prefix of that state with `tokens_new`
+     // lora_new: the lora config of the new prompt, the states made with another config are skipped
+-    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const;
++    // neuron_steer_hash_new: skip cached prompts filled under a different residual push set
++    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best, uint64_t neuron_steer_hash_new = 0) const;
+ 
+     // true if load() can find a better starting point than `prompt`, in the RAM or on disk
+-    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const;
++    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot, uint64_t neuron_steer_hash_new = 0) const;
+ 
+     // restore the result of find_better into the slot `id_slot`
+     // n_ctx_slot: longer prompts are not loaded from the disk
+-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
++    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, uint64_t neuron_steer_hash_new = 0);
+ 
+     void update();
+ 
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index c16b545..1d392b8 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -104,6 +104,12 @@ struct task_params {
+ 
+     std::map<int, float> lora; // mapping adapter ID -> scale
+ 
++    // Dense residual steer: layer → n_embd vector. Empty = no push.
++    std::map<int, std::vector<float>> neuron_residuals;
++    // MoE: layer → expert → n_embd. Expert -1 is the shared expert.
++    std::map<int, std::map<int, std::vector<float>>> neuron_expert_residuals;
++    uint64_t neuron_steer_hash = 0;
++
+     std::vector<std::string> antiprompt;
+     std::vector<std::string> response_fields;
+ 
+diff --git a/tools/server/server-warm-disk.h b/tools/server/server-warm-disk.h
+index 26c6160..7175779 100644
+--- a/tools/server/server-warm-disk.h
++++ b/tools/server/server-warm-disk.h
+@@ -119,7 +119,8 @@ inline uint64_t llama_warm_forward(uint64_t id, const char * version, int32_t n_
+         float rope_freq_base, float rope_freq_scale,
+         float yarn_ext_factor, float yarn_attn_factor,
+         float yarn_beta_fast, float yarn_beta_slow,
+-        int32_t yarn_orig_ctx, int32_t rope_scaling_type) {
++        int32_t yarn_orig_ctx, int32_t rope_scaling_type,
++        uint64_t neuron_steer_hash = 0) {
+     if (version == nullptr) {
+         version = "";
+     }
+@@ -133,6 +134,7 @@ inline uint64_t llama_warm_forward(uint64_t id, const char * version, int32_t n_
+     id = llama_warm_mix_f32(id, yarn_beta_slow);
+     id = llama_warm_mix(id, (uint64_t) (int64_t) yarn_orig_ctx);
+     id = llama_warm_mix(id, (uint64_t) (int64_t) rope_scaling_type);
++    id = llama_warm_mix(id, neuron_steer_hash);
+     return id;
+ }
+ 
