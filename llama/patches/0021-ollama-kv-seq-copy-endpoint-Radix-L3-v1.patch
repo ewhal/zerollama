@@ -4,20 +4,14 @@ Date: Sat, 24 Oct 2026 20:34:45 -0700
 Subject: [PATCH] ollama: kv seq-copy endpoint (Radix L3 v1)
 
 ---
- tools/server/server-context.cpp   | 90 +++++++++++++++++++++++++++++++
- tools/server/server-context.h     |  1 +
- tools/server/server-context.h.rej |  9 ++++
- tools/server/server-task.cpp      | 13 +++++
- tools/server/server-task.h        | 10 ++++
- tools/server/server-task.h.rej    |  9 ++++
- tools/server/server.cpp.rej       |  9 ++++
- 7 files changed, 141 insertions(+)
- create mode 100644 tools/server/server-context.h.rej
- create mode 100644 tools/server/server-task.h.rej
- create mode 100644 tools/server/server.cpp.rej
+ tools/server/server-context.cpp | 90 +++++++++++++++++++++++++++++++++
+ tools/server/server-context.h   |  1 +
+ tools/server/server-task.cpp    | 13 +++++
+ tools/server/server-task.h      | 10 ++++
+ 4 files changed, 114 insertions(+)
 
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 4355da1e6..a416581c4 100644
+index 4355da1..a416581 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -3675,6 +3675,53 @@ private:
@@ -132,7 +126,7 @@ index 4355da1e6..a416581c4 100644
      auto res = create_response();
      if (!params.embedding) {
 diff --git a/tools/server/server-context.h b/tools/server/server-context.h
-index 4bd8cf30a..b45c38412 100644
+index 4bd8cf3..b45c384 100644
 --- a/tools/server/server-context.h
 +++ b/tools/server/server-context.h
 @@ -118,6 +118,7 @@ struct server_routes {
@@ -143,23 +137,8 @@ index 4bd8cf30a..b45c38412 100644
      server_http_context::handler_t get_props;
      server_http_context::handler_t post_props;
      server_http_context::handler_t post_infill;
-diff --git a/tools/server/server-context.h.rej b/tools/server/server-context.h.rej
-new file mode 100644
-index 000000000..c314d688a
---- /dev/null
-+++ b/tools/server/server-context.h.rej
-@@ -0,0 +1,9 @@
-+diff a/tools/server/server-context.h b/tools/server/server-context.h	(rejected hunks)
-+@@ -168,6 +169,7 @@ private:
-+     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
-+     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
-+     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);
-++    std::unique_ptr<server_res_generator> handle_kv_seq_copy(const server_http_req & req);
-+     std::unique_ptr<server_res_generator> handle_embeddings_impl(const server_http_req & req, task_response_type res_type);
-+     std::unique_ptr<server_res_generator> handle_count_tokens(const server_http_req & req, task_response_type res_type);
-+ 
 diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
-index eb668d84f..4965e77e5 100644
+index eb668d8..4965e77 100644
 --- a/tools/server/server-task.cpp
 +++ b/tools/server/server-task.cpp
 @@ -1854,6 +1854,19 @@ json server_task_result_slot_erase::to_json() {
@@ -183,7 +162,7 @@ index eb668d84f..4965e77e5 100644
  // server_task_result_get_lora
  //
 diff --git a/tools/server/server-task.h b/tools/server/server-task.h
-index 76ef70b69..8e8d5277d 100644
+index 76ef70b..8e8d527 100644
 --- a/tools/server/server-task.h
 +++ b/tools/server/server-task.h
 @@ -202,6 +202,8 @@ struct server_task {
@@ -210,33 +189,3 @@ index 76ef70b69..8e8d5277d 100644
  struct server_task_result_get_lora : server_task_result {
      struct lora {
          common_adapter_lora_info info;
-diff --git a/tools/server/server-task.h.rej b/tools/server/server-task.h.rej
-new file mode 100644
-index 000000000..8a051d593
---- /dev/null
-+++ b/tools/server/server-task.h.rej
-@@ -0,0 +1,9 @@
-+diff a/tools/server/server-task.h b/tools/server/server-task.h	(rejected hunks)
-+@@ -25,6 +25,7 @@ enum server_task_type {
-+     SERVER_TASK_TYPE_SLOT_SAVE,
-+     SERVER_TASK_TYPE_SLOT_RESTORE,
-+     SERVER_TASK_TYPE_SLOT_ERASE,
-++    SERVER_TASK_TYPE_SLOT_SEQ_COPY,
-+     SERVER_TASK_TYPE_GET_LORA,
-+     SERVER_TASK_TYPE_SET_LORA,
-+ };
-diff --git a/tools/server/server.cpp.rej b/tools/server/server.cpp.rej
-new file mode 100644
-index 000000000..9b749a66a
---- /dev/null
-+++ b/tools/server/server.cpp.rej
-@@ -0,0 +1,9 @@
-+diff a/tools/server/server.cpp b/tools/server/server.cpp	(rejected hunks)
-+@@ -293,6 +293,7 @@ int llama_server(common_params & params, int argc, char ** argv) {
-+     // Save & load slots
-+     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
-+     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
-++    ctx_http.post("/kv/seq-copy",              ex_wrapper(routes.post_kv_seq_copy));
-+ 
-+     // resumable streaming: a child binds the local session factories, the router binds
-+     // proxies that resolve the owning child, see server-stream.h

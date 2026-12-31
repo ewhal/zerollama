@@ -15,7 +15,7 @@ pause Metal residency keep-alive during long host compute windows.
  5 files changed, 173 insertions(+), 1 deletion(-)
 
 diff --git a/ggml/include/ggml-metal.h b/ggml/include/ggml-metal.h
-index 433838f0d..24df357b3 100644
+index 433838f..24df357 100644
 --- a/ggml/include/ggml-metal.h
 +++ b/ggml/include/ggml-metal.h
 @@ -26,6 +26,7 @@
@@ -58,7 +58,7 @@ index 433838f0d..24df357b3 100644
  }
  #endif
 diff --git a/ggml/src/ggml-metal/CMakeLists.txt b/ggml/src/ggml-metal/CMakeLists.txt
-index 90d6ad7c4..2486ab7b2 100644
+index 90d6ad7..2486ab7 100644
 --- a/ggml/src/ggml-metal/CMakeLists.txt
 +++ b/ggml/src/ggml-metal/CMakeLists.txt
 @@ -1,5 +1,6 @@
@@ -77,7 +77,7 @@ index 90d6ad7c4..2486ab7b2 100644
  
  if (GGML_METAL_NDEBUG)
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
-index f48867d0f..0c13b140f 100644
+index f48867d..0c13b14 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.h
 +++ b/ggml/src/ggml-metal/ggml-metal-device.h
 @@ -344,6 +344,12 @@ void ggml_metal_device_rsets_rm (ggml_metal_device_t dev, ggml_metal_rset_t rset
@@ -102,7 +102,7 @@ index f48867d0f..0c13b140f 100644
  void   ggml_metal_buffer_free     (ggml_metal_buffer_t buf);
  void * ggml_metal_buffer_get_base (ggml_metal_buffer_t buf);
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
-index 032babb39..22dda4d55 100644
+index 032babb..22dda4d 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.m
 +++ b/ggml/src/ggml-metal/ggml-metal-device.m
 @@ -8,6 +8,8 @@
@@ -114,7 +114,7 @@ index 032babb39..22dda4d55 100644
  #include <Metal/Metal.h>
  
  #include <stdatomic.h>
-@@ -945,6 +947,12 @@ void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder) {
+@@ -945,6 +947,12 @@ struct ggml_metal_rsets {
      atomic_bool d_stop;
      atomic_int  d_loop;
  
@@ -178,7 +178,7 @@ index 032babb39..22dda4d55 100644
  struct ggml_metal_event {
      void * obj; // id<MTLSharedEvent>
  
-@@ -2257,6 +2293,9 @@ static void ggml_metal_device_disable_tensor(ggml_metal_device_t dev) {
+@@ -2257,6 +2293,9 @@ struct ggml_metal_buffer {
  
      // pointers to global device
      ggml_metal_device_t dev;
@@ -239,7 +239,7 @@ index 032babb39..22dda4d55 100644
  }
  
 diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
-index ea9676f9c..60c8cdc5b 100644
+index ea9676f..60c8cdc 100644
 --- a/ggml/src/ggml-metal/ggml-metal.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal.cpp
 @@ -827,6 +827,24 @@ static ggml_backend_buffer_t ggml_backend_metal_device_buffer_mapped(ggml_backen

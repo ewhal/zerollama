@@ -5,7 +5,6 @@ Subject: [PATCH] Enable Eliza dflash-draft arch and size draft n_outputs_max
 
 ---
  common/speculative.cpp      |  24 ++-
- common/speculative.cpp.rej  |  57 -------
  src/CMakeLists.txt          |   1 +
  src/llama-arch.cpp          |  11 ++
  src/llama-arch.h            |   9 +
@@ -16,13 +15,12 @@ Subject: [PATCH] Enable Eliza dflash-draft arch and size draft n_outputs_max
  src/llama-model.h           |   4 +
  src/models/dflash-draft.cpp | 320 ++++++++++++++++++++++++++++++++++++
  src/models/models.h         |  13 ++
- 12 files changed, 473 insertions(+), 61 deletions(-)
- delete mode 100644 common/speculative.cpp.rej
+ 11 files changed, 473 insertions(+), 4 deletions(-)
  create mode 100644 src/llama-dflash-stubs.cpp
  create mode 100644 src/models/dflash-draft.cpp
 
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index d607be65a..c34127972 100644
+index d607be6..c341279 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -233,8 +233,11 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -77,71 +75,8 @@ index d607be65a..c34127972 100644
                      throw std::runtime_error(string_format("--spec-type %s requires a DFlash draft model",
                              common_speculative_type_to_str(config.type).c_str()));
                  }
-diff --git a/common/speculative.cpp.rej b/common/speculative.cpp.rej
-deleted file mode 100644
-index c4f733886..000000000
---- a/common/speculative.cpp.rej
-+++ /dev/null
-@@ -1,57 +0,0 @@
--diff a/common/speculative.cpp b/common/speculative.cpp	(rejected hunks)
--@@ -253,6 +255,22 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
-- 
--             throw std::runtime_error("the draft model number of sequences is incompatible with the speculative n_seq");
--         }
--+
--+        common_ane_draft_log_init(type, llama_model_n_embd(llama_get_model(ctx_dft)));
--+
--+        const bool dflash = (type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
--+        if (dflash || common_ane_draft_enabled()) {
--+            common_ane_draft_bind_target_ctx(ctx_tgt);
--+            llama_set_embeddings_pre_norm(ctx_tgt, true);
--+        }
--+
--+        // Why pre-norm: ANE handoff reads llama_get_embeddings_pre_norm_ith (see ane_draft_hook.cpp).
--+        if (common_ane_draft_enabled()) {
--+            llama_set_embeddings_pre_norm(ctx_dft, true);
--+            if (common_ane_draft_get_drive_mode() != COMMON_ANE_DRAFT_DRIVE_OFF) {
--+                llama_set_embeddings(ctx_dft, true);
--+            }
--+        }
--     }
-- 
--     void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
--@@ -359,11 +385,29 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
--                             common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
--                 }
-- 
---                // add drafted token for each sequence
---                const llama_token id = cur_p->data[0].id;
--+                llama_token id = cur_p->data[0].id;
--+                float pick_p = cur_p->data[0].p;
--+
--+                // B7: optional ANE tied-embed argmax replaces Metal sampler token (lab).
--+                const common_ane_draft_drive_mode drive = common_ane_draft_get_drive_mode();
--+                if (drive != COMMON_ANE_DRAFT_DRIVE_OFF) {
--+                    llama_token ane_id = 0;
--+                    float ane_p = 0.f;
--+                    float hidden_cos = 0.f;
--+                    if (common_ane_draft_try_drive_token(ctx_dft, i_batch - 1, &ane_id, &ane_p, &hidden_cos)) {
--+                        if (drive == COMMON_ANE_DRAFT_DRIVE_SHADOW) {
--+                            LOG_INF("%s: B7 shadow step=%d seq=%d ane_tok=%d metal_tok=%d match=%d hidden_cos=%.4f\n",
--+                                    __func__, i, (int) seq_id, (int) ane_id, (int) id, ane_id == id ? 1 : 0, hidden_cos);
--+                        } else {
--+                            id = ane_id;
--+                            pick_p = ane_p;
--+                            LOG_DBG("%s: B7 force seq=%d ane_tok=%d\n", __func__, (int) seq_id, (int) ane_id);
--+                        }
--+                    }
--+                }
-- 
--                 // only collect very high-confidence draft tokens
---                if (cur_p->data[0].p < params.p_min) {
--+                if (pick_p < params.p_min) {
--                     drafting[seq_id] = false;
--                     n_drafting--;
-- 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index b23c5a798..2a13494e5 100644
+index b23c5a7..2a13494 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -34,6 +34,7 @@ set(LLAMA_CORE_SOURCES
@@ -153,7 +88,7 @@ index b23c5a798..2a13494e5 100644
      llama-model-loader.cpp
      llama-model-saver.cpp
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
-index a403a4525..4b1adde1d 100644
+index a403a45..4b1adde 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
 @@ -165,6 +165,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
@@ -196,7 +131,7 @@ index a403a4525..4b1adde1d 100644
      {LLM_TENSOR_FC_NORM,                    {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
      {LLM_TENSOR_DSPARK_MARKOV_W1,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
 diff --git a/src/llama-arch.h b/src/llama-arch.h
-index 196b0a6ab..680460445 100644
+index 196b0a6..6804604 100644
 --- a/src/llama-arch.h
 +++ b/src/llama-arch.h
 @@ -184,6 +184,7 @@ enum llm_arch {
@@ -231,7 +166,7 @@ index 196b0a6ab..680460445 100644
      LLM_TENSOR_DSPARK_CONF_PROJ,
 diff --git a/src/llama-dflash-stubs.cpp b/src/llama-dflash-stubs.cpp
 new file mode 100644
-index 000000000..27458c0c3
+index 0000000..27458c0
 --- /dev/null
 +++ b/src/llama-dflash-stubs.cpp
 @@ -0,0 +1,42 @@
@@ -278,7 +213,7 @@ index 000000000..27458c0c3
 +
 +int32_t llama_context_cross_n_enc(const struct llama_context *) { return 0; }
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index 91e92ee3c..6a0f7baa2 100644
+index 91e92ee..6a0f7ba 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
 @@ -296,6 +296,9 @@ LLAMA_API void llama_set_dflash_target_export(struct llama_context * ctx_tgt, co
@@ -292,7 +227,7 @@ index 91e92ee3c..6a0f7baa2 100644
  LLAMA_API float * llama_get_dflash_attn_out_ith(struct llama_context * ctx, int32_t i);
  
 diff --git a/src/llama-hparams.h b/src/llama-hparams.h
-index fcaef3fe2..a60f96d22 100644
+index fcaef3f..a60f96d 100644
 --- a/src/llama-hparams.h
 +++ b/src/llama-hparams.h
 @@ -301,6 +301,13 @@ struct llama_hparams {
@@ -310,7 +245,7 @@ index fcaef3fe2..a60f96d22 100644
      uint32_t n_embd_out_impl = 0;
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index ceeb7f200..9d30ab992 100644
+index ceeb7f2..9d30ab9 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -395,6 +395,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
@@ -378,7 +313,7 @@ index ceeb7f200..9d30ab992 100644
  static void llama_tensor_rows_to_f32(const ggml_tensor * tensor, int64_t row0, int64_t n_rows, float * out) {
      const size_t   nelements = (size_t) n_rows * tensor->ne[0];
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 68d295db5..bb43463e8 100644
+index 68d295d..bb43463 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
 @@ -960,6 +960,10 @@ struct llama_model {
@@ -394,7 +329,7 @@ index 68d295db5..bb43463e8 100644
      struct ggml_tensor * lilicorr_pass_hidden_proj    = nullptr;
 diff --git a/src/models/dflash-draft.cpp b/src/models/dflash-draft.cpp
 new file mode 100644
-index 000000000..aafb95188
+index 0000000..aafb951
 --- /dev/null
 +++ b/src/models/dflash-draft.cpp
 @@ -0,0 +1,320 @@
@@ -719,7 +654,7 @@ index 000000000..aafb95188
 +    ggml_build_forward_expand(gf, cur);
 +}
 diff --git a/src/models/models.h b/src/models/models.h
-index b737d563f..1eca93900 100644
+index b737d56..1eca939 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
 @@ -1804,6 +1804,19 @@ struct llama_model_mistral_large4 : public llama_model_base {

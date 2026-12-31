@@ -11,7 +11,7 @@ Subject: [PATCH] ollama: wire fused QJL-K attention + CUDA SET_ROWS for
  4 files changed, 74 insertions(+), 2 deletions(-)
 
 diff --git a/common/fit.cpp b/common/fit.cpp
-index b780f2605..1bfc2957d 100644
+index b780f26..1bfc295 100644
 --- a/common/fit.cpp
 +++ b/common/fit.cpp
 @@ -901,7 +901,7 @@ static void common_params_fit_impl(
@@ -33,7 +33,7 @@ index b780f2605..1bfc2957d 100644
                  __func__, dev_names[id].c_str(), ngl_equal[id].n_layer, used/MiB,
                  (dmds_equal[id].free - used)/MiB);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index dc4e0c91b..b611fe92e 100644
+index dc4e0c9..b611fe9 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -30,6 +30,7 @@
@@ -45,7 +45,7 @@ index dc4e0c91b..b611fe92e 100644
  #include "ggml-cuda/getrows.cuh"
  #include "ggml-cuda/im2col.cuh"
 diff --git a/ggml/src/ggml-cuda/set-rows.cu b/ggml/src/ggml-cuda/set-rows.cu
-index cc8ddf4ac..a92be4ccc 100644
+index cc8ddf4..a92be4c 100644
 --- a/ggml/src/ggml-cuda/set-rows.cu
 +++ b/ggml/src/ggml-cuda/set-rows.cu
 @@ -4,6 +4,15 @@
@@ -96,7 +96,7 @@ index cc8ddf4ac..a92be4ccc 100644
          GGML_ABORT("unsupported type %s", ggml_type_name(dst->type));
      }
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 21967fd74..7490c9815 100644
+index 21967fd..7490c98 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -3400,6 +3400,43 @@ ggml_tensor * llm_graph_context::build_attn_mha(

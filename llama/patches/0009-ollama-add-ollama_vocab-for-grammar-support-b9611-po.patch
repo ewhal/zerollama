@@ -12,7 +12,7 @@ full llama_model. Clone clears o_vocab to avoid double-free.
  3 files changed, 60 insertions(+), 12 deletions(-)
 
 diff --git a/src/llama-grammar.cpp b/src/llama-grammar.cpp
-index feda32622..6d7304c27 100644
+index feda326..6d7304c 100644
 --- a/src/llama-grammar.cpp
 +++ b/src/llama-grammar.cpp
 @@ -1460,6 +1460,7 @@ llama_grammar_candidates llama_grammar_reject_candidates_for_stack(
@@ -140,7 +140,7 @@ index feda32622..6d7304c27 100644
 +}
 +
 diff --git a/src/llama-grammar.h b/src/llama-grammar.h
-index fedc70969..dbe26f0a6 100644
+index fedc709..dbe26f0 100644
 --- a/src/llama-grammar.h
 +++ b/src/llama-grammar.h
 @@ -5,10 +5,20 @@
@@ -188,7 +188,7 @@ index fedc70969..dbe26f0a6 100644
                        const char * grammar_root,
                                bool lazy,
 diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
-index d8cd441a5..5668a3e61 100644
+index d8cd441..5668a3e 100644
 --- a/src/llama-sampler.cpp
 +++ b/src/llama-sampler.cpp
 @@ -2714,7 +2714,7 @@ static void llama_sampler_grammar_reset(struct llama_sampler * smpl) {

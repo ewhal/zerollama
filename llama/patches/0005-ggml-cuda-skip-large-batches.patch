@@ -10,7 +10,7 @@ fallback to cpu
  1 file changed, 3 insertions(+)
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 42f6645e9..e48ddc292 100644
+index 42f6645..e48ddc2 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -3705,6 +3705,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g

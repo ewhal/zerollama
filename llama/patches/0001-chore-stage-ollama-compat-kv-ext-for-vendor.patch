@@ -24,7 +24,7 @@ Subject: [PATCH] chore: stage ollama compat + kv-ext for vendor
 
 diff --git a/include/llama-kv-ext.h b/include/llama-kv-ext.h
 new file mode 100644
-index 000000000..32705a314
+index 0000000..32705a3
 --- /dev/null
 +++ b/include/llama-kv-ext.h
 @@ -0,0 +1,245 @@
@@ -274,7 +274,7 @@ index 000000000..32705a314
 +#endif
 +
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 1638cd8db..6ca290dd0 100644
+index 1638cd8..6ca290d 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -33,6 +33,7 @@ set(LLAMA_CORE_SOURCES
@@ -312,7 +312,7 @@ index 1638cd8db..6ca290dd0 100644
 +# zerollama Phase 15 v47: external buffer alias probe + validate (no tensor mutation)
 +target_compile_definitions(llama PRIVATE LLAMA_KV_EXT_EXTERNAL_ALIAS=1)
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index ecd14c68d..cf621e17e 100644
+index ecd14c6..cf621e1 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -88,9 +88,11 @@ llama_kv_cache::llama_kv_cache(
@@ -329,7 +329,7 @@ index ecd14c68d..cf621e17e 100644
      other(static_cast<llama_kv_cache *>(mem_other)),
      v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 07cd83ea2..b51aa5f41 100644
+index 07cd83e..b51aa5f 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -95,9 +95,6 @@ public:
@@ -406,7 +406,7 @@ index 07cd83ea2..b51aa5f41 100644
  
 diff --git a/src/llama-memory-kv-ext.cpp b/src/llama-memory-kv-ext.cpp
 new file mode 100644
-index 000000000..d4bef15b4
+index 0000000..d4bef15
 --- /dev/null
 +++ b/src/llama-memory-kv-ext.cpp
 @@ -0,0 +1,553 @@
@@ -965,7 +965,7 @@ index 000000000..d4bef15b4
 +}
 diff --git a/src/ollama-compat/llama-ollama-compat-util.cpp b/src/ollama-compat/llama-ollama-compat-util.cpp
 new file mode 120000
-index 000000000..916a18ff8
+index 0000000..916a18f
 --- /dev/null
 +++ b/src/ollama-compat/llama-ollama-compat-util.cpp
 @@ -0,0 +1 @@
@@ -973,7 +973,7 @@ index 000000000..916a18ff8
 \ No newline at end of file
 diff --git a/src/ollama-compat/llama-ollama-compat-util.h b/src/ollama-compat/llama-ollama-compat-util.h
 new file mode 120000
-index 000000000..74c23f92d
+index 0000000..74c23f9
 --- /dev/null
 +++ b/src/ollama-compat/llama-ollama-compat-util.h
 @@ -0,0 +1 @@
@@ -981,7 +981,7 @@ index 000000000..74c23f92d
 \ No newline at end of file
 diff --git a/src/ollama-compat/llama-ollama-compat.cpp b/src/ollama-compat/llama-ollama-compat.cpp
 new file mode 120000
-index 000000000..9af5aa24f
+index 0000000..9af5aa2
 --- /dev/null
 +++ b/src/ollama-compat/llama-ollama-compat.cpp
 @@ -0,0 +1 @@
@@ -989,14 +989,14 @@ index 000000000..9af5aa24f
 \ No newline at end of file
 diff --git a/src/ollama-compat/llama-ollama-compat.h b/src/ollama-compat/llama-ollama-compat.h
 new file mode 120000
-index 000000000..05760aa00
+index 0000000..05760aa
 --- /dev/null
 +++ b/src/ollama-compat/llama-ollama-compat.h
 @@ -0,0 +1 @@
 +/Users/user1/Sites/inference/zerollama/llama/compat/llama-ollama-compat.h
 \ No newline at end of file
 diff --git a/tools/mtmd/CMakeLists.txt b/tools/mtmd/CMakeLists.txt
-index 460c96f56..3ddb6d523 100644
+index 460c96f..3ddb6d5 100644
 --- a/tools/mtmd/CMakeLists.txt
 +++ b/tools/mtmd/CMakeLists.txt
 @@ -131,6 +131,10 @@ set_source_files_properties(${MTMD_CORE_SOURCES}

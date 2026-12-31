@@ -4,17 +4,15 @@ Date: Sat, 24 Oct 2026 20:34:45 -0700
 Subject: [PATCH] ollama: multi-GPU SWA flash-attn mmproj VRAM prompt tuning
 
 ---
- common/fit.cpp                      | 130 +++++++++++++++++++---------
- src/llama-context.cpp               |   8 ++
- tools/server/server-common.cpp      |  57 ++++++++++++
- tools/server/server-common.h        |   5 ++
- tools/server/server-context.cpp     |  55 ++++++++++++
- tools/server/server-context.cpp.rej |  22 +++++
- 6 files changed, 236 insertions(+), 41 deletions(-)
- create mode 100644 tools/server/server-context.cpp.rej
+ common/fit.cpp                  | 130 ++++++++++++++++++++++----------
+ src/llama-context.cpp           |   8 ++
+ tools/server/server-common.cpp  |  57 ++++++++++++++
+ tools/server/server-common.h    |   5 ++
+ tools/server/server-context.cpp |  55 ++++++++++++++
+ 5 files changed, 214 insertions(+), 41 deletions(-)
 
 diff --git a/common/fit.cpp b/common/fit.cpp
-index 773aa27dc..b780f2605 100644
+index 773aa27..b780f26 100644
 --- a/common/fit.cpp
 +++ b/common/fit.cpp
 @@ -64,6 +64,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
@@ -270,7 +268,7 @@ index 773aa27dc..b780f2605 100644
  
      for (size_t id = 0; id < devs.size(); id++) {
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 9fb20c5eb..e9cb5d4d6 100644
+index 9fb20c5..e9cb5d4 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -800,6 +800,14 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
@@ -289,7 +287,7 @@ index 9fb20c5eb..e9cb5d4d6 100644
  
      // the fallback attends to the whole unified cache with a dense mask
 diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
-index 44cf10ae3..6d28a8c64 100644
+index 44cf10a..6d28a8c 100644
 --- a/tools/server/server-common.cpp
 +++ b/tools/server/server-common.cpp
 @@ -832,6 +832,63 @@ void server_tokens::keep_first(size_t n) {
@@ -357,7 +355,7 @@ index 44cf10ae3..6d28a8c64 100644
      llama_tokens text_tokens;
      text_tokens.reserve(tokens.size());
 diff --git a/tools/server/server-common.h b/tools/server/server-common.h
-index 791889cbf..c7a99d755 100644
+index 791889c..c7a99d7 100644
 --- a/tools/server/server-common.h
 +++ b/tools/server/server-common.h
 @@ -264,6 +264,11 @@ public:
@@ -373,7 +371,7 @@ index 791889cbf..c7a99d755 100644
  
      size_t get_common_prefix(const server_tokens & b) const;
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index a416581c4..d24042ff6 100644
+index a416581..d24042f 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -36,6 +36,50 @@
@@ -445,31 +443,3 @@ index a416581c4..d24042ff6 100644
              if (!is_resume) {
                  mtmd_helper_log_set(common_log_default_callback, nullptr);
              }
-diff --git a/tools/server/server-context.cpp.rej b/tools/server/server-context.cpp.rej
-new file mode 100644
-index 000000000..27eac4874
---- /dev/null
-+++ b/tools/server/server-context.cpp.rej
-@@ -0,0 +1,22 @@
-+diff a/tools/server/server-context.cpp b/tools/server/server-context.cpp	(rejected hunks)
-+@@ -1795,6 +1850,20 @@ private:
-+             return false;
-+         }
-+ 
-++        const size_t prompt_limit = slot.n_ctx > 0 ? (size_t) slot.n_ctx - 1 : 0;
-++        if (prompt_limit > 0 && task.tokens.size() > prompt_limit) {
-++            int n_keep = task.params.n_keep < 0 ? (int) task.tokens.size() : task.params.n_keep;
-++            if (add_bos_token) {
-++                n_keep += 1;
-++            }
-++            n_keep = std::min((int) prompt_limit, n_keep);
-++            const size_t orig = task.tokens.size();
-++            if (task.tokens.truncate_to_limit(prompt_limit, (size_t) n_keep)) {
-++                SLT_WRN(slot, "prompt truncated from %zu to %zu tokens to fit context\n", orig, prompt_limit);
-++                slot.truncated = true;
-++            }
-++        }
-++
-+         SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
-+ 
-+         // initialize samplers

@@ -10,7 +10,7 @@ Subject: [PATCH] fix string arr kv loading
  3 files changed, 8 insertions(+), 7 deletions(-)
 
 diff --git a/ggml/include/gguf.h b/ggml/include/gguf.h
-index 7423d3fcc..44f755866 100644
+index 7423d3f..44f7558 100644
 --- a/ggml/include/gguf.h
 +++ b/ggml/include/gguf.h
 @@ -122,6 +122,7 @@ extern "C" {
@@ -22,7 +22,7 @@ index 7423d3fcc..44f755866 100644
      // get ith C string from array with given key_id
      GGML_API const char * gguf_get_arr_str (const struct gguf_context * ctx, int64_t key_id, size_t i);
 diff --git a/ggml/src/gguf.cpp b/ggml/src/gguf.cpp
-index 5fb2d22c8..15b1d9bde 100644
+index 5fb2d22..15b1d9b 100644
 --- a/ggml/src/gguf.cpp
 +++ b/ggml/src/gguf.cpp
 @@ -1085,10 +1085,14 @@ enum gguf_type gguf_get_arr_type(const struct gguf_context * ctx, int64_t key_id
@@ -50,7 +50,7 @@ index 5fb2d22c8..15b1d9bde 100644
  }
  
 diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
-index ce1d2dfe3..44e348377 100644
+index ce1d2df..44e3483 100644
 --- a/src/llama-vocab.cpp
 +++ b/src/llama-vocab.cpp
 @@ -2700,11 +2700,8 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {

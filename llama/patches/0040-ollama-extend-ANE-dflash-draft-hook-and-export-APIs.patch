@@ -8,14 +8,12 @@ Subject: [PATCH] ollama: extend ANE dflash draft hook and export APIs
  common/ane_draft_hook.h     |  14 ++
  common/ane_draft_session.mm |  74 ++++++--
  common/speculative.cpp      |  13 ++
- common/speculative.cpp.rej  |  57 ++++++
  src/llama-context.cpp       |  20 ++
  src/llama-ext.h             |  83 ++++++++
- 7 files changed, 598 insertions(+), 32 deletions(-)
- create mode 100644 common/speculative.cpp.rej
+ 6 files changed, 541 insertions(+), 32 deletions(-)
 
 diff --git a/common/ane_draft_hook.cpp b/common/ane_draft_hook.cpp
-index e960c38f4..e0ce989ec 100644
+index e960c38..e0ce989 100644
 --- a/common/ane_draft_hook.cpp
 +++ b/common/ane_draft_hook.cpp
 @@ -11,11 +11,46 @@
@@ -564,7 +562,7 @@ index e960c38f4..e0ce989ec 100644
 +#endif
 +}
 diff --git a/common/ane_draft_hook.h b/common/ane_draft_hook.h
-index 670c3cdfe..ec9efcb74 100644
+index 670c3cd..ec9efcb 100644
 --- a/common/ane_draft_hook.h
 +++ b/common/ane_draft_hook.h
 @@ -57,6 +57,20 @@ bool common_ane_draft_try_drive_token(struct llama_context * ctx_dft, int32_t i_
@@ -589,7 +587,7 @@ index 670c3cdfe..ec9efcb74 100644
  bool ane_dflash_qkv_host_fp32_enabled(void);
  
 diff --git a/common/ane_draft_session.mm b/common/ane_draft_session.mm
-index 3cf6f5038..6e845b6c4 100644
+index 3cf6f50..6e845b6 100644
 --- a/common/ane_draft_session.mm
 +++ b/common/ane_draft_session.mm
 @@ -2807,12 +2807,23 @@ static bool ane_session_eval_dflash_chain12(int seq) {
@@ -718,7 +716,7 @@ index 3cf6f5038..6e845b6c4 100644
          memcpy(g_session.lastDflashQ, q, (size_t) qn * sizeof(float));
      }
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 478a4bcd9..d607be65a 100644
+index 478a4bc..d607be6 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -1,5 +1,7 @@
@@ -768,71 +766,8 @@ index 478a4bcd9..d607be65a 100644
              ++i;
          }
  
-diff --git a/common/speculative.cpp.rej b/common/speculative.cpp.rej
-new file mode 100644
-index 000000000..c4f733886
---- /dev/null
-+++ b/common/speculative.cpp.rej
-@@ -0,0 +1,57 @@
-+diff a/common/speculative.cpp b/common/speculative.cpp	(rejected hunks)
-+@@ -253,6 +255,22 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
-+ 
-+             throw std::runtime_error("the draft model number of sequences is incompatible with the speculative n_seq");
-+         }
-++
-++        common_ane_draft_log_init(type, llama_model_n_embd(llama_get_model(ctx_dft)));
-++
-++        const bool dflash = (type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
-++        if (dflash || common_ane_draft_enabled()) {
-++            common_ane_draft_bind_target_ctx(ctx_tgt);
-++            llama_set_embeddings_pre_norm(ctx_tgt, true);
-++        }
-++
-++        // Why pre-norm: ANE handoff reads llama_get_embeddings_pre_norm_ith (see ane_draft_hook.cpp).
-++        if (common_ane_draft_enabled()) {
-++            llama_set_embeddings_pre_norm(ctx_dft, true);
-++            if (common_ane_draft_get_drive_mode() != COMMON_ANE_DRAFT_DRIVE_OFF) {
-++                llama_set_embeddings(ctx_dft, true);
-++            }
-++        }
-+     }
-+ 
-+     void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
-+@@ -359,11 +385,29 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
-+                             common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
-+                 }
-+ 
-+-                // add drafted token for each sequence
-+-                const llama_token id = cur_p->data[0].id;
-++                llama_token id = cur_p->data[0].id;
-++                float pick_p = cur_p->data[0].p;
-++
-++                // B7: optional ANE tied-embed argmax replaces Metal sampler token (lab).
-++                const common_ane_draft_drive_mode drive = common_ane_draft_get_drive_mode();
-++                if (drive != COMMON_ANE_DRAFT_DRIVE_OFF) {
-++                    llama_token ane_id = 0;
-++                    float ane_p = 0.f;
-++                    float hidden_cos = 0.f;
-++                    if (common_ane_draft_try_drive_token(ctx_dft, i_batch - 1, &ane_id, &ane_p, &hidden_cos)) {
-++                        if (drive == COMMON_ANE_DRAFT_DRIVE_SHADOW) {
-++                            LOG_INF("%s: B7 shadow step=%d seq=%d ane_tok=%d metal_tok=%d match=%d hidden_cos=%.4f\n",
-++                                    __func__, i, (int) seq_id, (int) ane_id, (int) id, ane_id == id ? 1 : 0, hidden_cos);
-++                        } else {
-++                            id = ane_id;
-++                            pick_p = ane_p;
-++                            LOG_DBG("%s: B7 force seq=%d ane_tok=%d\n", __func__, (int) seq_id, (int) ane_id);
-++                        }
-++                    }
-++                }
-+ 
-+                 // only collect very high-confidence draft tokens
-+-                if (cur_p->data[0].p < params.p_min) {
-++                if (pick_p < params.p_min) {
-+                     drafting[seq_id] = false;
-+                     n_drafting--;
-+ 
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index e9cb5d4d6..f5146e755 100644
+index e9cb5d4..f5146e7 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -5307,6 +5307,26 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
@@ -863,7 +798,7 @@ index e9cb5d4d6..f5146e755 100644
      if (!ctx) {
          return nullptr;
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index decc78550..91e92ee3c 100644
+index decc785..91e92ee 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
 @@ -252,6 +252,89 @@ LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_mode

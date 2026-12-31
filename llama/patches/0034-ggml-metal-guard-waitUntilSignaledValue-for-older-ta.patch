@@ -9,7 +9,7 @@ Subject: [PATCH] ggml-metal: guard waitUntilSignaledValue for older targets
  1 file changed, 30 insertions(+), 1 deletion(-)
 
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
-index edbbc6ae7..032babb39 100644
+index edbbc6a..032babb 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.m
 +++ b/ggml/src/ggml-metal/ggml-metal-device.m
 @@ -1528,7 +1528,36 @@ void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev

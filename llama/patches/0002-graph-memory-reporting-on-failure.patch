@@ -11,7 +11,7 @@ Subject: [PATCH] graph memory reporting on failure
  4 files changed, 42 insertions(+), 3 deletions(-)
 
 diff --git a/ggml/include/ggml-alloc.h b/ggml/include/ggml-alloc.h
-index 00278f04a..10313e75e 100644
+index 00278f0..10313e7 100644
 --- a/ggml/include/ggml-alloc.h
 +++ b/ggml/include/ggml-alloc.h
 @@ -72,6 +72,7 @@ GGML_API bool ggml_gallocr_reserve_n(
@@ -23,7 +23,7 @@ index 00278f04a..10313e75e 100644
  // create an allocator that allocates its graphs in the buffers of parent, the buffers grow to fit the graphs of the parent and of all its children
  // and are freed with the last of these allocators
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
-index 2c8434b8c..0518debaa 100644
+index 2c8434b..0518deb 100644
 --- a/ggml/include/ggml-backend.h
 +++ b/ggml/include/ggml-backend.h
 @@ -379,6 +379,7 @@ extern "C" {
@@ -35,7 +35,7 @@ index 2c8434b8c..0518debaa 100644
      GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
      GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
 diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
-index 101eae652..9b9baa0d9 100644
+index 101eae6..9b9baa0 100644
 --- a/ggml/src/ggml-alloc.c
 +++ b/ggml/src/ggml-alloc.c
 @@ -507,6 +507,7 @@ struct ggml_gallocr {
@@ -128,7 +128,7 @@ index 101eae652..9b9baa0d9 100644
  
  static struct ggml_tensor ** ggml_backend_alloc_ctx_tensors_from_buft_collect(
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 2e7e0ed7f..58680f9c1 100644
+index 2e7e0ed..58680f9 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -2805,6 +2805,13 @@ size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backe

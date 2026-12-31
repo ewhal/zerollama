@@ -10,7 +10,7 @@ Subject: [PATCH] ollama: ggml no-alloc scheduler mode (b9509 port)
  3 files changed, 94 insertions(+), 3 deletions(-)
 
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
-index 7cadeeb10..ecf90dbc2 100644
+index 7cadeeb..ecf90db 100644
 --- a/ggml/include/ggml-backend.h
 +++ b/ggml/include/ggml-backend.h
 @@ -357,6 +357,7 @@ extern "C" {
@@ -22,7 +22,7 @@ index 7cadeeb10..ecf90dbc2 100644
  
      // Initialize backend buffers from a measure graph
 diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
-index 3017cc298..70966e4e1 100644
+index 3017cc2..70966e4 100644
 --- a/ggml/src/ggml-backend-impl.h
 +++ b/ggml/src/ggml-backend-impl.h
 @@ -30,12 +30,17 @@ extern "C" {
@@ -69,7 +69,7 @@ index 3017cc298..70966e4e1 100644
  
      struct ggml_backend {
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index c89346a17..25f04adad 100644
+index c89346a..25f04ad 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -38,11 +38,27 @@ const char * ggml_backend_buft_name(ggml_backend_buffer_type_t buft) {

@@ -11,7 +11,7 @@ onto checkpoint_min_step so ZEROLLAMA_LLAMA_FORK profiles work on ggml-org.
  1 file changed, 17 insertions(+)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index d2be50b65..d0fbb5d33 100644
+index d2be50b..d0fbb5d 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -289,6 +289,14 @@ const std::vector<ggml_type> kv_cache_types = {

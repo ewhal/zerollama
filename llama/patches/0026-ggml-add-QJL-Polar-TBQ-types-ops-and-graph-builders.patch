@@ -37,7 +37,7 @@ GGML_FTYPE_MOSTLY_Q4_POLAR = 102 added for GGUF model loading.
  3 files changed, 332 insertions(+), 2 deletions(-)
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 9a824d401..4fb43ff8a 100644
+index 9a824d4..4fb43ff 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -260,8 +260,16 @@ extern "C" {
@@ -125,7 +125,7 @@ index 9a824d401..4fb43ff8a 100644
      GGML_API struct ggml_tensor * ggml_ssm_conv(
              struct ggml_context * ctx,
 diff --git a/ggml/src/ggml-common.h b/ggml/src/ggml-common.h
-index 653fb9e2c..941ec5413 100644
+index 653fb9e..941ec54 100644
 --- a/ggml/src/ggml-common.h
 +++ b/ggml/src/ggml-common.h
 @@ -278,6 +278,57 @@ typedef struct {
@@ -187,7 +187,7 @@ index 653fb9e2c..941ec5413 100644
  typedef struct {
      GGML_EXTENSION union {
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index b97812c82..43e73f167 100644
+index b97812c..43e73f1 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -973,6 +973,48 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {

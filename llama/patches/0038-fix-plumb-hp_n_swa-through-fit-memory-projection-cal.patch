@@ -10,7 +10,7 @@ common_get_device_memory_data(_impl) signature after SWA projection work.
  1 file changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index d24042ff6..325689504 100644
+index d24042f..3256895 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -3758,8 +3758,8 @@ private:

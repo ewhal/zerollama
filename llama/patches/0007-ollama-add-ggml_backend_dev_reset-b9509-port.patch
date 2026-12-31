@@ -15,7 +15,7 @@ Subject: [PATCH] ollama: add ggml_backend_dev_reset (b9509 port)
  8 files changed, 17 insertions(+)
 
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
-index 0518debaa..7cadeeb10 100644
+index 0518deb..7cadeeb 100644
 --- a/ggml/include/ggml-backend.h
 +++ b/ggml/include/ggml-backend.h
 @@ -192,6 +192,7 @@ extern "C" {
@@ -27,7 +27,7 @@ index 0518debaa..7cadeeb10 100644
      GGML_API ggml_backend_buffer_type_t    ggml_backend_dev_host_buffer_type(ggml_backend_dev_t device);
      GGML_API ggml_backend_buffer_t         ggml_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t device, void * ptr, size_t size, size_t max_tensor_size);
 diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
-index 482d6b33c..3017cc298 100644
+index 482d6b3..3017cc2 100644
 --- a/ggml/src/ggml-backend-impl.h
 +++ b/ggml/src/ggml-backend-impl.h
 @@ -234,6 +234,9 @@ extern "C" {
@@ -41,7 +41,7 @@ index 482d6b33c..3017cc298 100644
  
      struct ggml_backend_device {
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 58680f9c1..c89346a17 100644
+index 58680f9..c89346a 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -1025,6 +1025,14 @@ ggml_backend_t ggml_backend_dev_init(ggml_backend_dev_t device, const char * par
@@ -60,7 +60,7 @@ index 58680f9c1..c89346a17 100644
      GGML_ASSERT(device);
      return device->iface.get_buffer_type(device);
 diff --git a/ggml/src/ggml-blas/ggml-blas.cpp b/ggml/src/ggml-blas/ggml-blas.cpp
-index 854050caa..59f439a5a 100644
+index 854050c..59f439a 100644
 --- a/ggml/src/ggml-blas/ggml-blas.cpp
 +++ b/ggml/src/ggml-blas/ggml-blas.cpp
 @@ -480,6 +480,7 @@ static const struct ggml_backend_device_i ggml_backend_blas_device_i = {
@@ -72,7 +72,7 @@ index 854050caa..59f439a5a 100644
  
  // backend reg interface
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index bd05bfbb8..85d9c5754 100644
+index bd05bfb..85d9c57 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
 @@ -609,6 +609,7 @@ static const struct ggml_backend_device_i ggml_backend_cpu_device_i = {
@@ -84,7 +84,7 @@ index bd05bfbb8..85d9c5754 100644
  
  // CPU backend - backend (reg)
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index e48ddc292..4583d23a5 100644
+index e48ddc2..4583d23 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -4228,6 +4228,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
@@ -96,7 +96,7 @@ index e48ddc292..4583d23a5 100644
  
  // backend reg
 diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
-index bcd70c797..3e5f37d11 100644
+index bcd70c7..3e5f37d 100644
 --- a/ggml/src/ggml-metal/ggml-metal.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal.cpp
 @@ -908,6 +908,7 @@ static ggml_backend_device_i ggml_backend_metal_device_i = {
@@ -108,7 +108,7 @@ index bcd70c797..3e5f37d11 100644
  
  // backend registry
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 6a41b8ac1..1933c0f6f 100644
+index 6a41b8a..1933c0f 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -21033,6 +21033,7 @@ static const struct ggml_backend_device_i ggml_backend_vk_device_i = {

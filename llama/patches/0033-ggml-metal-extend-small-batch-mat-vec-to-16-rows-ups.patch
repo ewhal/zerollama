@@ -9,7 +9,7 @@ Subject: [PATCH] ggml-metal: extend small-batch mat-vec to 16 rows (upstream
  1 file changed, 15 insertions(+), 2 deletions(-)
 
 diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-index 6cd24192b..452afca37 100644
+index 6cd2419..452afca 100644
 --- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
 @@ -2891,7 +2891,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {

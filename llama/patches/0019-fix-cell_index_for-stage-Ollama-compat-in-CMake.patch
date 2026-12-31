@@ -8,7 +8,7 @@ Subject: [PATCH] fix: cell_index_for + stage Ollama compat in CMake
  1 file changed, 4 deletions(-)
 
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index de79de23f..2f53f2101 100644
+index de79de2..2f53f21 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -863,10 +863,6 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {

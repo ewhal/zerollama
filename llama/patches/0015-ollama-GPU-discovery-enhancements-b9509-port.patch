@@ -4,21 +4,19 @@ Date: Sat, 24 Oct 2026 20:34:44 -0700
 Subject: [PATCH] ollama: GPU discovery enhancements (b9509 port)
 
 ---
- ggml/include/ggml-backend.h         |   7 +
- ggml/src/CMakeLists.txt             |   2 +
- ggml/src/ggml-cuda/ggml-cuda.cu     | 112 +++++-
- ggml/src/ggml-cuda/ggml-cuda.cu.rej |  30 ++
- ggml/src/ggml-impl.h                |   8 +
- ggml/src/ggml-metal/ggml-metal.cpp  |   2 +
- ggml/src/mem_hip.cpp                | 558 ++++++++++++++++++++++++++++
- ggml/src/mem_nvml.cpp               | 274 ++++++++++++++
- 8 files changed, 985 insertions(+), 8 deletions(-)
- create mode 100644 ggml/src/ggml-cuda/ggml-cuda.cu.rej
+ ggml/include/ggml-backend.h        |   7 +
+ ggml/src/CMakeLists.txt            |   2 +
+ ggml/src/ggml-cuda/ggml-cuda.cu    | 112 +++++-
+ ggml/src/ggml-impl.h               |   8 +
+ ggml/src/ggml-metal/ggml-metal.cpp |   2 +
+ ggml/src/mem_hip.cpp               | 558 +++++++++++++++++++++++++++++
+ ggml/src/mem_nvml.cpp              | 274 ++++++++++++++
+ 7 files changed, 955 insertions(+), 8 deletions(-)
  create mode 100644 ggml/src/mem_hip.cpp
  create mode 100644 ggml/src/mem_nvml.cpp
 
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
-index ecf90dbc2..15784b8d7 100644
+index ecf90db..15784b8 100644
 --- a/ggml/include/ggml-backend.h
 +++ b/ggml/include/ggml-backend.h
 @@ -183,6 +183,13 @@ extern "C" {
@@ -36,7 +34,7 @@ index ecf90dbc2..15784b8d7 100644
  
      GGML_API const char *                  ggml_backend_dev_name(ggml_backend_dev_t device);
 diff --git a/ggml/src/CMakeLists.txt b/ggml/src/CMakeLists.txt
-index 20de5a864..332c9a983 100644
+index 20de5a8..332c9a9 100644
 --- a/ggml/src/CMakeLists.txt
 +++ b/ggml/src/CMakeLists.txt
 @@ -200,6 +200,8 @@ add_library(ggml-base
@@ -49,7 +47,7 @@ index 20de5a864..332c9a983 100644
  
  set_target_properties(ggml-base PROPERTIES
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 4583d23a5..dc4e0c91b 100644
+index 4583d23..dc4e0c9 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -281,6 +281,50 @@ static int ggml_cuda_parse_id(const char * devName) {
@@ -208,44 +206,8 @@ index 4583d23a5..dc4e0c91b 100644
                  dev_ctx->op_offload_min_batch_size = min_batch_size;
  
                  ggml_backend_dev_t dev = new ggml_backend_device {
-diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu.rej b/ggml/src/ggml-cuda/ggml-cuda.cu.rej
-new file mode 100644
-index 000000000..5ac6bc18e
---- /dev/null
-+++ b/ggml/src/ggml-cuda/ggml-cuda.cu.rej
-@@ -0,0 +1,30 @@
-+diff a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu	(rejected hunks)
-+@@ -5120,6 +5203,20 @@ static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_back
-+     props->description = ggml_backend_cuda_device_get_description(dev);
-+     props->type        = ggml_backend_cuda_device_get_type(dev);
-+     props->device_id   = ctx->pci_bus_id.empty() ? nullptr : ctx->pci_bus_id.c_str();
-++
-++#if defined(GGML_USE_HIP)
-++    int cc = ggml_cuda_info().devices[ctx->device].cc - GGML_CUDA_CC_OFFSET_AMD;
-++    props->compute_major = cc / 0x100;
-++    props->compute_minor = cc - (props->compute_major * 0x100);
-++#else
-++    props->compute_major = ctx->major;
-++    props->compute_minor = ctx->minor;
-++#endif
-++    props->driver_major = ctx->driver_major;
-++    props->driver_minor = ctx->driver_minor;
-++    props->integrated = ctx->integrated;
-++    props->library = GGML_CUDA_NAME;
-++
-+     ggml_backend_cuda_device_get_memory(dev, &props->memory_free, &props->memory_total);
-+ 
-+     bool host_buffer = getenv("GGML_CUDA_NO_PINNED") == nullptr;
-+@@ -5836,6 +5933,7 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
-+         if (!initialized) {
-+             ggml_backend_cuda_reg_context * ctx = new ggml_backend_cuda_reg_context;
-+             const int min_batch_size = getenv("GGML_OP_OFFLOAD_MIN_BATCH") ? atoi(getenv("GGML_OP_OFFLOAD_MIN_BATCH")) : 32;
-++            int driverVersion = 0;
-+ 
-+             const ggml_cuda_device_info & info = ggml_cuda_info();
-+             const bool virtual_devices = info.device_count > info.physical_device_count;
 diff --git a/ggml/src/ggml-impl.h b/ggml/src/ggml-impl.h
-index 9a04f64b1..27c12059c 100644
+index 9a04f64..27c1205 100644
 --- a/ggml/src/ggml-impl.h
 +++ b/ggml/src/ggml-impl.h
 @@ -861,6 +861,14 @@ struct ggml_gallocr;
@@ -264,7 +226,7 @@ index 9a04f64b1..27c12059c 100644
  }
  #endif
 diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
-index 3e5f37d11..ea9676f9c 100644
+index 3e5f37d..ea9676f 100644
 --- a/ggml/src/ggml-metal/ggml-metal.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal.cpp
 @@ -765,6 +765,7 @@ static enum ggml_backend_dev_type ggml_backend_metal_device_get_type(ggml_backen
@@ -285,7 +247,7 @@ index 3e5f37d11..ea9676f9c 100644
          /* .host_buffer           = */ false,
 diff --git a/ggml/src/mem_hip.cpp b/ggml/src/mem_hip.cpp
 new file mode 100644
-index 000000000..fa9997fb9
+index 0000000..fa9997f
 --- /dev/null
 +++ b/ggml/src/mem_hip.cpp
 @@ -0,0 +1,558 @@
@@ -850,7 +812,7 @@ index 000000000..fa9997fb9
 \ No newline at end of file
 diff --git a/ggml/src/mem_nvml.cpp b/ggml/src/mem_nvml.cpp
 new file mode 100644
-index 000000000..f473a2a2c
+index 0000000..f473a2a
 --- /dev/null
 +++ b/ggml/src/mem_nvml.cpp
 @@ -0,0 +1,274 @@

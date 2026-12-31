@@ -13,7 +13,7 @@ Subject: [PATCH] ggml-cpu: register TBQ/QJL/Polar type_traits and wire op
  5 files changed, 233 insertions(+), 4 deletions(-)
 
 diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
-index 41362f21e..dee6d59a3 100644
+index 41362f2..dee6d59 100644
 --- a/ggml/src/ggml-cpu/CMakeLists.txt
 +++ b/ggml/src/ggml-cpu/CMakeLists.txt
 @@ -57,10 +57,10 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
@@ -32,7 +32,7 @@ index 41362f21e..dee6d59a3 100644
          ggml-cpu/qjl/qjl_cpu_features.h
          ggml-cpu/qjl/qjl_dispatch.c
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 8d32f13b5..51640518f 100644
+index 8d32f13..5164051 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -437,6 +437,37 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
@@ -137,7 +137,7 @@ index 8d32f13b5..51640518f 100644
                      {
                          const int64_t    D = node->src[0]->ne[0];
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index eccb836ab..ed8ea96ef 100644
+index eccb836..ed8ea96 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -691,6 +691,10 @@ void ggml_compute_forward_add(
@@ -221,7 +221,7 @@ index eccb836ab..ed8ea96ef 100644
          case GGML_TYPE_IQ2_XS:
          case GGML_TYPE_IQ3_XXS:
 diff --git a/ggml/src/ggml-cpu/quants.c b/ggml/src/ggml-cpu/quants.c
-index 24cb75860..f4eef4f18 100644
+index 24cb758..f4eef4f 100644
 --- a/ggml/src/ggml-cpu/quants.c
 +++ b/ggml/src/ggml-cpu/quants.c
 @@ -751,6 +751,106 @@ void ggml_vec_dot_tbq4_0_f32(int n, float * GGML_RESTRICT s, size_t bs, const vo
@@ -332,7 +332,7 @@ index 24cb75860..f4eef4f18 100644
      assert(nrc == 1);
      UNUSED(nrc);
 diff --git a/ggml/src/ggml-cpu/quants.h b/ggml/src/ggml-cpu/quants.h
-index ab3096fe7..89ae18087 100644
+index ab3096f..89ae180 100644
 --- a/ggml/src/ggml-cpu/quants.h
 +++ b/ggml/src/ggml-cpu/quants.h
 @@ -43,6 +43,29 @@ void quantize_row_tbq3_tcq(const float * GGML_RESTRICT x, void * GGML_RESTRICT y

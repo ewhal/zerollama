@@ -10,7 +10,7 @@ implementation used by Phase 15 / hybrid memory.
  1 file changed, 4 insertions(+), 2 deletions(-)
 
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index b51aa5f41..aeaa3e29a 100644
+index b51aa5f..aeaa3e2 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -178,6 +178,9 @@ public:

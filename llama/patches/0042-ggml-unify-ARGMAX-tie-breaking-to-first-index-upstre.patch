@@ -11,7 +11,7 @@ ties to match torch/numpy and other backends.
  1 file changed, 5 insertions(+), 2 deletions(-)
 
 diff --git a/ggml/src/ggml-cpu/vec.h b/ggml/src/ggml-cpu/vec.h
-index 3cc4d3491..6c5958009 100644
+index 3cc4d34..6c59580 100644
 --- a/ggml/src/ggml-cpu/vec.h
 +++ b/ggml/src/ggml-cpu/vec.h
 @@ -1758,8 +1758,11 @@ inline static void ggml_vec_argmax_f32(const int n, int * s, const float * x) {
