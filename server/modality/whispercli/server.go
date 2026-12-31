@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/server/modality/loopbackproc"
 )
 
@@ -48,6 +49,7 @@ func StartServer(ctx context.Context, bin, modelPath string) (*Server, error) {
 		proc: loopbackproc.New(loopbackproc.Config{
 			Name:          "whisper-server",
 			HealthTimeout: 2 * time.Minute,
+			IdleTTL:       envconfig.ModalityIdleTTL(),
 		}),
 		client: &http.Client{Timeout: 10 * time.Minute},
 		bin:    bin,

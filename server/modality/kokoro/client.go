@@ -328,6 +328,7 @@ func StartServer(ctx context.Context, modelPath, voicesPath, defaultVoice string
 			Name:           "kokoro",
 			HealthTimeout:  envconfig.ModalityKokoroTimeout(),
 			DetachStartCtx: true,
+			IdleTTL:        envconfig.ModalityIdleTTL(),
 		}),
 		client:       &http.Client{}, // request context bounds speak
 		model:        modelPath,

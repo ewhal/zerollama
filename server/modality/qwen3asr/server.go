@@ -75,6 +75,7 @@ func StartServer(ctx context.Context, modelDir string) (*Server, error) {
 			HealthTimeout:  10 * time.Minute,
 			HealthCheck:    healthOK,
 			DetachStartCtx: true,
+			IdleTTL:        envconfig.ModalityIdleTTL(),
 		}),
 		client:   &http.Client{Timeout: 10 * time.Minute},
 		modelDir: modelDir,

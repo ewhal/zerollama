@@ -254,6 +254,7 @@ func StartServer(ctx context.Context, modelPath string) (*Server, error) {
 			Name:           "neural-vad",
 			HealthTimeout:  2 * time.Minute,
 			DetachStartCtx: true,
+			IdleTTL:        envconfig.ModalityIdleTTL(),
 		}),
 		client: &http.Client{Timeout: 5 * time.Second},
 		model:  modelPath,
