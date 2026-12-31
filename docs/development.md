@@ -37,6 +37,18 @@ The CLI binary is **`zerollama`**. A plain `go build` writes an executable named
 > [!NOTE]
 > Ollama includes native code compiled with CGO.  From time to time these data structures can change and CGO can get out of sync resulting in unexpected crashes.  You can force a full build of the native code by running `go clean -cache` first. 
 
+## Common developer commands (`Makefile`)
+
+The top-level [`Makefile`](../Makefile) wraps the routine offline checks, unit tests, and platform build scripts (vendor `llama.cpp` sync stays in [`Makefile.sync`](../Makefile.sync)):
+
+```bash
+make help            # list all documented targets
+make check           # pin sync + GPU script lint + llama.cpp patch doctor & audit
+make test-go-fast    # pure-Go (CGO_ENABLED=0) unit test subset
+make test-go         # ensure ggml headers + core CGO Go suite (mirrors CI)
+make test-runtime    # Python runtime pytest suite (runtime/)
+make audit-patches   # llama/patches/*.patch topic/hotspot/duplicate report
+```
 
 ## macOS (Apple Silicon)
 
