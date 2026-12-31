@@ -512,11 +512,20 @@ func recordAgentStatsResponseOut(m *inferenceAccessMeta) {
 	}
 	fields["prompt_eval_count"] = m.promptEvalCount
 	fields["eval_count"] = m.evalCount
-	if key := strings.TrimSpace(m.promptCacheKey); key != "" {
-		fields["prompt_cache_key"] = key
-	}
 	fields["cached_prompt_tokens"] = m.cachedPromptTokens
 	agentstats.Record("response_out", fields)
+
+	promptTotal := int64(m.promptTokens)
+	if promptTotal <= 0 {
+		promptTotal = int64(m.promptEvalCount + m.cachedPromptTokens)
+	} else if int64(m.cachedPromptTokens) > promptTotal {
+		promptTotal = int64(m.cachedPromptTokens)
+	}
+	agentstats.RecordAgentTurn(
+		promptTotal,
+		int64(m.cachedPromptTokens),
+		strings.EqualFold(strings.TrimSpace(m.doneReason), "preempted"),
+	)
 }
 
 // RecordAgentStatsEvent records a named agent/Gemma diagnostic event to the JSONL log.

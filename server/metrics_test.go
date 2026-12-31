@@ -139,6 +139,39 @@ func TestWriteAgentTelemetryMetricsZeroSnapshot(t *testing.T) {
 	assertPrometheusTextFormat(t, got)
 }
 
+func TestRecordAgentStatsResponseOutFeedsTelemetry(t *testing.T) {
+	before := agentstats.TelemetrySnapshot()
+	recordAgentStatsResponseOut(&inferenceAccessMeta{
+		route:              "/v1/chat/completions",
+		model:              "qwen3:8b",
+		promptTokens:       2000,
+		promptEvalCount:    500,
+		cachedPromptTokens: 1500,
+		doneReason:         "stop",
+	})
+	recordAgentStatsResponseOut(&inferenceAccessMeta{
+		route:              "/api/chat",
+		model:              "qwen3:8b",
+		promptEvalCount:    300,
+		cachedPromptTokens: 700,
+		doneReason:         "preempted",
+	})
+	after := agentstats.TelemetrySnapshot()
+
+	if got := after.TurnsTotal - before.TurnsTotal; got != 2 {
+		t.Fatalf("turns delta = %d, want 2", got)
+	}
+	if got := after.PromptTokensTotal - before.PromptTokensTotal; got != 3000 {
+		t.Fatalf("prompt tokens delta = %d, want 3000", got)
+	}
+	if got := after.CachedTokensTotal - before.CachedTokensTotal; got != 2200 {
+		t.Fatalf("cached tokens delta = %d, want 2200", got)
+	}
+	if got := after.PreemptedTotal - before.PreemptedTotal; got != 1 {
+		t.Fatalf("preempted delta = %d, want 1", got)
+	}
+}
+
 var promSampleRe = regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]*(\{[a-zA-Z_][a-zA-Z0-9_]*="([^"\\]|\\.)*"(,[a-zA-Z_][a-zA-Z0-9_]*="([^"\\]|\\.)*")*\})? [+-]?([0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?|NaN|\+Inf|-Inf)$`)
 
 func assertPrometheusTextFormat(t *testing.T, body string) {
