@@ -2176,7 +2176,8 @@ func (opts *Options) FromMap(m map[string]any) error {
 			switch key {
 			case "eliza", "prompt_cache_key", "cache_seed",
 				"zerollama", "keep_alive", "enable_prefix_mm_cache",
-				"enable_pld", "enable_mtp", "enable_drafter":
+				"enable_pld", "enable_mtp", "enable_drafter",
+				"sleep_namespace", "sleep_steer_disable":
 			default:
 				slog.Warn("invalid option provided", "option", key)
 			}

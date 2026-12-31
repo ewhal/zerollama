@@ -23,11 +23,11 @@ Fast-memory and slow-memory complement each other: observe and consolidate behav
 
 ```text
   [1. Wake]                        [2. Sleep]                       [3. Retention Gate]               [4. Serve Control]
-  ZEROLLAMA_NEURON_OBSERVE=1       zerollama sleep steer            POST /api/sleep/steer/            POST /api/sleep/steer/activate
+  ZEROLLAMA_NEURON_OBSERVE=1       zerollama sleep steer            POST /api/sleep/steer/            POST /api/sleep/steer/cycles/:id/activate
   GET /api/atlas/:model/observe    consolidate                      cycles/:id/assess                 POST /api/sleep/steer/rollback
   GET /api/atlas/:model/discover   POST /api/sleep/steer/cycles     (behavior + holdout probes)       POST /api/sleep/steer/reset
                │                                │                                │                    GET  /api/sleep/steer/active
-               └────────── candidate ──────────►└─────── pending cycle ─────────►└──── passed ───────►│
+               └────────── candidate ──────────►└─────── candidate cycle ───────►└──── passed ───────►│
                            channels                      (KB profile)                  gate           │
                ◄──────────────────────── live traffic observed under active profile ──────────────────┘
 ```
@@ -67,7 +67,7 @@ Before a cycle can become active, run retention probes via `POST /api/sleep/stee
 
 Once a cycle passes the retention gate:
 
-- **Activate (`POST /api/sleep/steer/activate`)**: Atomically binds the cycle's profile as active for `(model, namespace)` and pushes the previous active profile onto the rollback pointer. Subsequent requests on `/api/chat`, `/api/generate`, and `/v1/chat/completions` pick up the new profile in `<1 ms` with no runner restart.
+- **Activate (`POST /api/sleep/steer/cycles/:id/activate`)**: Atomically binds the cycle's profile as active for the namespace and pushes the previous active profile onto the rollback stack. Subsequent requests on `/api/chat`, `/api/generate`, and `/v1/chat/completions` pick up the new profile in `<1 ms` with no runner restart (unless bypassed with `options.sleep_steer_disable: true` or `options.zerollama.sleep_steer_disable: true`; select a non-default namespace via `options.sleep_namespace` or `options.zerollama.sleep_namespace`).
 - **Rollback (`POST /api/sleep/steer/rollback`)**: Atomically restores the immediately preceding active profile for `(model, namespace)` in `<1 ms`.
 - **Fast-memory reset (`POST /api/sleep/steer/reset`)**: Immediately clears the active steering profile for `(model, namespace)` back to unsteered baseline weights while keeping historical cycle and assessment records intact for audit.
 - **Inspect (`GET /api/sleep/steer/active`)**: Returns the currently active profile, bound `blob_digest`, `cycle_id`, `namespace`, and effective `neurons` list.
@@ -115,7 +115,7 @@ All files are KB-sized JSON. Removing or resetting `active/<model-key>.json` imm
 | `GET` | `/api/sleep/steer/cycles` | List consolidation cycles (filterable by `model`, `namespace`, `status`) |
 | `GET` | `/api/sleep/steer/cycles/:id` | Fetch cycle profile, provenance, and retention assessment |
 | `POST` | `/api/sleep/steer/cycles/:id/assess` | Retention gate: run target + holdout probes and record pass/fail verdict |
-| `POST` | `/api/sleep/steer/activate` | Promote a passing cycle to active for `(model, namespace)` (`<1 ms`) |
+| `POST` | `/api/sleep/steer/cycles/:id/activate` | Promote a passing cycle to active for the namespace (`<1 ms`) |
 | `POST` | `/api/sleep/steer/rollback` | Restore the prior active profile for `(model, namespace)` (`<1 ms`) |
 | `POST` | `/api/sleep/steer/reset` | Fast-memory reset: clear active steering for `(model, namespace)` |
 | `GET` | `/api/sleep/steer/active` | Inspect active profile(s), bound `blob_digest`, and effective pushes |
@@ -127,45 +127,48 @@ All files are KB-sized JSON. Removing or resetting `active/<model-key>.json` imm
 curl -sS "$OLLAMA_HOST/api/atlas/qwen3:8b/observe"
 curl -sS "$OLLAMA_HOST/api/atlas/qwen3:8b/discover?layer=9"
 
-# 2. Sleep — consolidate a candidate steering profile (stays pending; does not affect live traffic)
+# 2. Sleep — consolidate a candidate steering profile (stays candidate; does not affect live traffic)
 CYCLE_ID=$(curl -sS -X POST "$OLLAMA_HOST/api/sleep/steer/cycles" \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "qwen3:8b",
+    "model_name": "qwen3:8b",
     "namespace": "ops-concise",
-    "summary": "Consolidate concise operator tone from Wake layer-9 observations",
+    "notes": "Consolidate concise operator tone from Wake layer-9 observations",
     "neurons": [
       {"layer": 9, "n": 7601, "dose": 0.35, "dose_unit": "length", "mode": "add"}
     ]
-  }' | jq -r '.id')
+  }' | jq -r '.cycle_id')
 
 # 3. Retention gate — assess target behavior + base retention probes before promotion
 curl -sS -X POST "$OLLAMA_HOST/api/sleep/steer/cycles/$CYCLE_ID/assess" \
   -H 'Content-Type: application/json' \
   -d '{
-    "probes": [
-      {"name": "concise-format", "prompt": "Summarize TCP handshake in one sentence.", "kind": "target"},
-      {"name": "math-retention", "prompt": "What is 17 * 23?", "expect_contains": "391", "kind": "retention"}
+    "namespace": "ops-concise",
+    "target_probes": [
+      {"name": "concise-format", "baseline": 0.40, "candidate": 0.85, "held_out": true}
+    ],
+    "retention_probes": [
+      {"name": "math-retention", "baseline": 0.92, "candidate": 0.91}
     ]
   }'
 
 # 4. Activate — <1ms atomic promotion (refused if assessment did not pass or blob_digest drifted)
-curl -sS -X POST "$OLLAMA_HOST/api/sleep/steer/activate" \
+curl -sS -X POST "$OLLAMA_HOST/api/sleep/steer/cycles/$CYCLE_ID/activate" \
   -H 'Content-Type: application/json' \
-  -d "{\"cycle_id\": \"$CYCLE_ID\", \"namespace\": \"ops-concise\"}"
+  -d '{"namespace": "ops-concise"}'
 
 # 5. Inspect active profile
-curl -sS "$OLLAMA_HOST/api/sleep/steer/active?model=qwen3:8b&namespace=ops-concise"
+curl -sS "$OLLAMA_HOST/api/sleep/steer/active?namespace=ops-concise"
 
 # 6. Rollback to prior active profile (<1ms)
 curl -sS -X POST "$OLLAMA_HOST/api/sleep/steer/rollback" \
   -H 'Content-Type: application/json' \
-  -d '{"model": "qwen3:8b", "namespace": "ops-concise"}'
+  -d '{"namespace": "ops-concise"}'
 
 # 7. Fast-memory reset — clear active steering back to unsteered baseline weights
 curl -sS -X POST "$OLLAMA_HOST/api/sleep/steer/reset" \
   -H 'Content-Type: application/json' \
-  -d '{"model": "qwen3:8b", "namespace": "ops-concise"}'
+  -d '{"namespace": "ops-concise", "reason": "graduated to slow-memory LoRA"}'
 ```
 
 ## CLI quick reference

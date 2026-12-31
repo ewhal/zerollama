@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/server"
 	"github.com/ollama/ollama/server/sleepsteer"
 )
 
@@ -694,5 +695,114 @@ func TestSleepSteerRootCLIRegistration(t *testing.T) {
 		if err != nil || c == nil || c.Name() != sub {
 			t.Fatalf("expected 'sleep steer %s' subcommand on root CLI, got cmd=%v err=%v", sub, c, err)
 		}
+	}
+}
+
+func TestSleepSteerLiveServerIntegration(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	srv := &server.Server{}
+	handler, err := srv.GenerateRoutes(nil)
+	if err != nil {
+		t.Fatalf("GenerateRoutes: %v", err)
+	}
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+
+	runCLI := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		c := NewSleepCommand()
+		c.SetOut(&out)
+		c.SetErr(&out)
+		c.SetArgs(append([]string{"steer"}, args...))
+		err := c.Execute()
+		return out.String(), err
+	}
+
+	// 1. Consolidate cycle 1 (without prompts -> creates candidate cycle on real server)
+	out, err := runCLI("consolidate", "qwen3:8b", "--namespace", "live-ns", "--neuron", "L9.N7601:0.35", "--notes", "cycle one", "--json")
+	if err != nil {
+		t.Fatalf("consolidate cycle 1 failed: %v\n%s", err, out)
+	}
+	var c1Res struct {
+		Cycle *sleepsteer.Cycle `json:"cycle"`
+	}
+	if err := json.Unmarshal([]byte(out), &c1Res); err != nil || c1Res.Cycle == nil || c1Res.Cycle.CycleID == "" {
+		t.Fatalf("decode consolidate 1 output: err=%v out=%s", err, out)
+	}
+	c1ID := c1Res.Cycle.CycleID
+
+	// 2. Activate before assessment must fail (412)
+	if _, err := runCLI("activate", c1ID, "--namespace", "live-ns"); err == nil {
+		t.Fatalf("expected activate without assessment to fail")
+	}
+
+	// 3. Record passing assessment on real server
+	assessBody := `{"namespace":"live-ns","target_probes":[{"name":"tone","baseline":0.3,"candidate":0.9}],"retention_probes":[{"name":"math","baseline":0.9,"candidate":0.9}]}`
+	resp, err := http.Post(ts.URL+"/api/sleep/steer/cycles/"+c1ID+"/assess", "application/json", strings.NewReader(assessBody))
+	if err != nil {
+		t.Fatalf("POST assess: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST assess status = %d, want 200", resp.StatusCode)
+	}
+
+	// 4. Activate cycle 1 via CLI
+	if out, err := runCLI("activate", c1ID, "--namespace", "live-ns", "--json"); err != nil {
+		t.Fatalf("activate cycle 1 failed: %v\n%s", err, out)
+	}
+
+	// 5. Consolidate + force-activate cycle 2 via CLI
+	out, err = runCLI("consolidate", "qwen3:8b", "--namespace", "live-ns", "--neuron", "L10.N1200:-0.2", "--parent", c1ID, "--json")
+	if err != nil {
+		t.Fatalf("consolidate cycle 2 failed: %v\n%s", err, out)
+	}
+	var c2Res struct {
+		Cycle *sleepsteer.Cycle `json:"cycle"`
+	}
+	if err := json.Unmarshal([]byte(out), &c2Res); err != nil || c2Res.Cycle == nil || c2Res.Cycle.CycleID == "" {
+		t.Fatalf("decode consolidate 2 output: err=%v out=%s", err, out)
+	}
+	c2ID := c2Res.Cycle.CycleID
+
+	if out, err := runCLI("activate", c2ID, "--namespace", "live-ns", "--force", "--json"); err != nil {
+		t.Fatalf("force-activate cycle 2 failed: %v\n%s", err, out)
+	}
+
+	// 6. Status shows cycle 2 active
+	out, err = runCLI("status", "--namespace", "live-ns", "--json")
+	if err != nil {
+		t.Fatalf("status failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, c2ID) {
+		t.Fatalf("status output missing active cycle %s:\n%s", c2ID, out)
+	}
+
+	// 7. Rollback restores cycle 1
+	out, err = runCLI("rollback", "--namespace", "live-ns", "--json")
+	if err != nil {
+		t.Fatalf("rollback failed: %v\n%s", err, out)
+	}
+	var rb sleepsteer.ActiveProfile
+	if err := json.Unmarshal([]byte(out), &rb); err != nil {
+		t.Fatalf("decode rollback: %v\n%s", err, out)
+	}
+	if rb.ActiveCycleID != c1ID {
+		t.Fatalf("rollback active_cycle_id = %q, want %q", rb.ActiveCycleID, c1ID)
+	}
+
+	// 8. Reset clears fast memory cleanly
+	out, err = runCLI("reset", "--namespace", "live-ns", "--reason", "integration test clear", "--json")
+	if err != nil {
+		t.Fatalf("reset failed: %v\n%s", err, out)
+	}
+	var rst sleepsteer.ActiveProfile
+	if err := json.Unmarshal([]byte(out), &rst); err != nil {
+		t.Fatalf("decode reset: %v\n%s", err, out)
+	}
+	if rst.ActiveCycleID != "" || len(rst.Neurons) != 0 || rst.ResetReason != "integration test clear" {
+		t.Fatalf("unexpected reset profile: %+v", rst)
 	}
 }

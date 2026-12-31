@@ -31,6 +31,7 @@ GO_FAST_PKGS := \
 	./api/... \
 	./server/openapi/... \
 	./server/remotestore/... \
+	./server/sleepsteer/... \
 	./server/modality/loopbackproc/... \
 	./server/modality/whispercli/... \
 	./server/modality/qwen3asr/... \

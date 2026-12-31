@@ -55,6 +55,7 @@ import (
 	"github.com/ollama/ollama/server/modality/comfyui"
 	"github.com/ollama/ollama/server/openapi"
 	"github.com/ollama/ollama/server/remotestore"
+	"github.com/ollama/ollama/server/sleepsteer"
 	"github.com/ollama/ollama/server/vram"
 	"github.com/ollama/ollama/types/errtypes"
 	"github.com/ollama/ollama/types/model"
@@ -153,6 +154,10 @@ type Server struct {
 
 	// assignHolds — F5 short-TTL soft holds from fleet assign tokens.
 	assignHolds *AssignHoldRegistry
+
+	// sleepSteer — Neural Sleep Steering durable store (lazily initialized unless injected in tests).
+	sleepSteerMu sync.Mutex
+	sleepSteer   *sleepsteer.Store
 }
 
 func init() {
@@ -252,6 +257,10 @@ func (s *Server) modelOptions(model *Model, requestOpts map[string]any) (api.Opt
 		if strings.EqualFold(opts.SpecType, "draft-mtp") || strings.EqualFold(opts.SpecType, "mtp") {
 			opts.SpecType = ""
 		}
+	}
+
+	if err := s.injectSleepSteerOptions(model, requestOpts, &opts); err != nil {
+		return api.Options{}, err
 	}
 
 	return opts, nil
@@ -2103,6 +2112,7 @@ func (s *Server) GenerateRoutes(rc *ollama.Registry) (http.Handler, error) {
 	r.HEAD("/api/blobs/:digest", s.HeadBlobHandler)
 	r.POST("/api/copy", s.CopyHandler)
 	s.registerWeightEditRoutes(r)
+	s.registerSleepSteerRoutes(r)
 	r.POST("/api/repair", s.RepairHandler)
 	r.POST("/api/experimental/web_search", s.WebSearchExperimentalHandler)
 	r.POST("/api/experimental/web_fetch", s.WebFetchExperimentalHandler)

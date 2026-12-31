@@ -4324,6 +4324,276 @@ components:
           type: string
         model:
           type: string
+    SleepSteerNeuronPushRequest:
+      type: object
+      description: MLP-channel steering push targeting a dense, routed expert, or shared expert channel.
+      properties:
+        layer:
+          type: integer
+          minimum: 0
+        expert:
+          type: integer
+          description: Routed expert index (>=0) or -1 for shared expert.
+        n:
+          type: integer
+          minimum: 0
+        raw:
+          type: number
+          format: float
+        id:
+          type: string
+          description: Shorthand neuron address (e.g. L9.N7601, L9.E2.N14, L9.S.N3).
+        mode:
+          type: string
+          enum: [add, mul]
+        dose:
+          type: number
+          format: float
+        dose_unit:
+          type: string
+    SleepSteerModelFingerprint:
+      type: object
+      properties:
+        architecture:
+          type: string
+        block_count:
+          type: integer
+        embedding_length:
+          type: integer
+        feed_forward_length:
+          type: integer
+    SleepSteerProbeScore:
+      type: object
+      required: [name, baseline, candidate]
+      properties:
+        name:
+          type: string
+        baseline:
+          type: number
+          format: double
+        candidate:
+          type: number
+          format: double
+        delta:
+          type: number
+          format: double
+        held_out:
+          type: boolean
+        details:
+          type: string
+    SleepSteerAssessmentGate:
+      type: object
+      properties:
+        min_target_gain:
+          type: number
+          format: double
+        max_retention_drop:
+          type: number
+          format: double
+        min_held_out:
+          type: integer
+          minimum: 0
+    SleepSteerAssessmentReport:
+      type: object
+      properties:
+        passed:
+          type: boolean
+        reasons:
+          type: array
+          items:
+            type: string
+        target_baseline_mean:
+          type: number
+          format: double
+        target_candidate_mean:
+          type: number
+          format: double
+        target_gain:
+          type: number
+          format: double
+        retention_baseline_mean:
+          type: number
+          format: double
+        retention_candidate_mean:
+          type: number
+          format: double
+        retention_drop:
+          type: number
+          format: double
+        held_out_count:
+          type: integer
+        target_probes:
+          type: array
+          items:
+            $ref: "#/components/schemas/SleepSteerProbeScore"
+        retention_probes:
+          type: array
+          items:
+            $ref: "#/components/schemas/SleepSteerProbeScore"
+        gate:
+          $ref: "#/components/schemas/SleepSteerAssessmentGate"
+        assessed_at:
+          type: string
+          format: date-time
+    SleepSteerCycle:
+      type: object
+      properties:
+        cycle_id:
+          type: string
+        namespace:
+          type: string
+        idempotency_key:
+          type: string
+        parent_cycle_id:
+          type: string
+        model_name:
+          type: string
+        blob_digest:
+          type: string
+        fingerprint:
+          $ref: "#/components/schemas/SleepSteerModelFingerprint"
+        status:
+          type: string
+          enum: [candidate, assessed, active, rolled_back, failed]
+        source:
+          type: string
+        notes:
+          type: string
+        neurons:
+          type: array
+          items:
+            $ref: "#/components/schemas/SleepSteerNeuronPushRequest"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        assessment:
+          $ref: "#/components/schemas/SleepSteerAssessmentReport"
+    SleepSteerActiveProfile:
+      type: object
+      properties:
+        namespace:
+          type: string
+        active_cycle_id:
+          type: string
+        model_name:
+          type: string
+        blob_digest:
+          type: string
+        fingerprint:
+          $ref: "#/components/schemas/SleepSteerModelFingerprint"
+        neurons:
+          type: array
+          items:
+            $ref: "#/components/schemas/SleepSteerNeuronPushRequest"
+        previous_cycle_ids:
+          type: array
+          items:
+            type: string
+        activated_at:
+          type: string
+          format: date-time
+        forced:
+          type: boolean
+        reset_reason:
+          type: string
+    SleepSteerCreateCycleRequest:
+      type: object
+      required: [neurons]
+      properties:
+        namespace:
+          type: string
+          description: Isolation namespace (default `"default"`).
+        idempotency_key:
+          type: string
+        parent_cycle_id:
+          type: string
+        model_name:
+          type: string
+          description: Target model name. Required unless `model` alias is provided.
+        model:
+          type: string
+          description: Convenience alias for `model_name`.
+        blob_digest:
+          type: string
+          description: Primary GGUF weight blob digest (enriched best-effort from local model if omitted).
+        fingerprint:
+          $ref: "#/components/schemas/SleepSteerModelFingerprint"
+        source:
+          type: string
+        notes:
+          type: string
+        neurons:
+          type: array
+          minItems: 1
+          maxItems: 8
+          items:
+            $ref: "#/components/schemas/SleepSteerNeuronPushRequest"
+    SleepSteerListCyclesResponse:
+      type: object
+      required: [namespace, cycles]
+      properties:
+        namespace:
+          type: string
+        cycles:
+          type: array
+          items:
+            $ref: "#/components/schemas/SleepSteerCycle"
+    SleepSteerAssessCycleRequest:
+      type: object
+      required: [target_probes]
+      properties:
+        namespace:
+          type: string
+        target_probes:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/SleepSteerProbeScore"
+        retention_probes:
+          type: array
+          items:
+            $ref: "#/components/schemas/SleepSteerProbeScore"
+        gate:
+          $ref: "#/components/schemas/SleepSteerAssessmentGate"
+    SleepSteerActivateRequest:
+      type: object
+      properties:
+        namespace:
+          type: string
+        force:
+          type: boolean
+          description: When true, bypasses the retention assessment gate.
+    SleepSteerRollbackRequest:
+      type: object
+      properties:
+        namespace:
+          type: string
+    SleepSteerResetRequest:
+      type: object
+      properties:
+        namespace:
+          type: string
+        reason:
+          type: string
+    SleepSteerActiveResponse:
+      type: object
+      required: [profiles]
+      properties:
+        namespace:
+          type: string
+          description: Present when filtered by the `namespace` query parameter.
+        active:
+          description: Active profile for the requested namespace, or null when inactive. Omitted when listing all namespaces.
+          oneOf:
+            - $ref: "#/components/schemas/SleepSteerActiveProfile"
+            - type: "null"
+        profiles:
+          type: array
+          items:
+            $ref: "#/components/schemas/SleepSteerActiveProfile"
 paths:
   /api/generate:
     post:
@@ -7863,6 +8133,266 @@ paths:
           description: Missing model or not a ComfyUI image tag
         "404":
           description: Model not found
+  /api/sleep/steer/cycles:
+    post:
+      tags: [Sleep Steering]
+      summary: Create a candidate sleep-steering consolidation cycle
+      description: >
+        Persists a candidate fast-memory steering profile (`<=8` neuron pushes) without
+        mutating live traffic. Replaying the same `idempotency_key` with an identical
+        payload returns `200` with `X-SleepSteer-Replayed: true`.
+      operationId: sleepSteerCreateCycle
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SleepSteerCreateCycleRequest"
+      responses:
+        "200":
+          description: Idempotent replay of existing cycle
+          headers:
+            X-SleepSteer-Replayed:
+              description: Set to `true` when an existing cycle was replayed.
+              schema:
+                type: string
+                enum: ["true"]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SleepSteerCycle"
+        "201":
+          description: Candidate cycle created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SleepSteerCycle"
+        "400":
+          description: Invalid namespace, request, or neuron pushes
+        "404":
+          description: Referenced parent cycle not found
+        "409":
+          description: Idempotency key conflict with different payload
+    get:
+      tags: [Sleep Steering]
+      summary: List sleep-steering cycles
+      description: Returns cycles in a namespace sorted newest-first, optionally filtered by model substring or status.
+      operationId: sleepSteerListCycles
+      parameters:
+        - name: namespace
+          in: query
+          required: false
+          schema:
+            type: string
+            default: default
+        - name: model
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [candidate, assessed, active, rolled_back, failed]
+      responses:
+        "200":
+          description: List of cycles in the namespace
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SleepSteerListCyclesResponse"
+        "400":
+          description: Invalid namespace
+  /api/sleep/steer/cycles/{id}:
+    get:
+      tags: [Sleep Steering]
+      summary: Get a sleep-steering cycle by ID
+      operationId: sleepSteerGetCycle
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: namespace
+          in: query
+          required: false
+          schema:
+            type: string
+            default: default
+      responses:
+        "200":
+          description: Cycle details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SleepSteerCycle"
+        "400":
+          description: Invalid namespace or cycle ID
+        "404":
+          description: Cycle not found
+  /api/sleep/steer/cycles/{id}/assess:
+    post:
+      tags: [Sleep Steering]
+      summary: Record retention-gate assessment for a cycle
+      description: >
+        Evaluates target and retention probe scores against gate thresholds and transitions
+        the cycle to `assessed` (passed) or `failed`.
+      operationId: sleepSteerAssessCycle
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: namespace
+          in: query
+          required: false
+          schema:
+            type: string
+            default: default
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SleepSteerAssessCycleRequest"
+      responses:
+        "200":
+          description: Updated cycle with recorded assessment report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SleepSteerCycle"
+        "400":
+          description: Invalid request, empty target_probes, or invalid namespace/cycle ID
+        "404":
+          description: Cycle not found
+  /api/sleep/steer/cycles/{id}/activate:
+    post:
+      tags: [Sleep Steering]
+      summary: Activate a sleep-steering cycle
+      description: >
+        Atomically promotes the cycle as the active fast-memory steering profile for its
+        namespace. Refuses unassessed/failed cycles (`412`) unless `force: true`, and refuses
+        mismatched local model `blob_digest` (`409`).
+      operationId: sleepSteerActivateCycle
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: namespace
+          in: query
+          required: false
+          schema:
+            type: string
+            default: default
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SleepSteerActivateRequest"
+      responses:
+        "200":
+          description: Activated steering profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SleepSteerActiveProfile"
+        "400":
+          description: Invalid request, namespace, or cycle ID
+        "404":
+          description: Cycle not found
+        "409":
+          description: Model blob_digest mismatch
+        "412":
+          description: Cycle has not passed assessment gate
+  /api/sleep/steer/rollback:
+    post:
+      tags: [Sleep Steering]
+      summary: Roll back active sleep steering
+      description: Atomically restores the previous active cycle in the namespace (or clears active steering if none remains).
+      operationId: sleepSteerRollback
+      parameters:
+        - name: namespace
+          in: query
+          required: false
+          schema:
+            type: string
+            default: default
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SleepSteerRollbackRequest"
+      responses:
+        "200":
+          description: Restored or cleared active profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SleepSteerActiveProfile"
+        "400":
+          description: Invalid namespace or request body
+        "409":
+          description: Nothing to rollback
+  /api/sleep/steer/reset:
+    post:
+      tags: [Sleep Steering]
+      summary: Reset fast-memory sleep steering
+      description: Clears the active steering profile for the namespace while retaining historical cycles and rollback history.
+      operationId: sleepSteerReset
+      parameters:
+        - name: namespace
+          in: query
+          required: false
+          schema:
+            type: string
+            default: default
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SleepSteerResetRequest"
+      responses:
+        "200":
+          description: Cleared active profile with recorded reset_reason
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SleepSteerActiveProfile"
+        "400":
+          description: Invalid namespace or request body
+  /api/sleep/steer/active:
+    get:
+      tags: [Sleep Steering]
+      summary: Inspect active sleep-steering profile(s)
+      description: >
+        When `namespace` is provided, returns that namespace's active profile (`active: null` if inactive).
+        When `namespace` is omitted, lists all active profiles across namespaces.
+      operationId: sleepSteerActive
+      parameters:
+        - name: namespace
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Active sleep-steering profile(s)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SleepSteerActiveResponse"
+        "400":
+          description: Invalid namespace
   /openapi.yaml:
     get:
       tags: [Meta]
