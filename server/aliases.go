@@ -109,6 +109,9 @@ func addAliasOverlay(name, target string) {
 // (name, false, nil). Chains and missing targets are errors.
 func resolveAlias(name string) (served string, aliased bool, err error) {
 	name = strings.TrimSpace(name)
+	if strings.HasPrefix(name, "sleep/") {
+		return resolveSleepAlias(name)
+	}
 	if name == "" {
 		return name, false, nil
 	}

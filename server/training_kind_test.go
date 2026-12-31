@@ -14,6 +14,7 @@ func TestNormalizeTrainingJobKind(t *testing.T) {
 		{"run_script", "run_script", true},
 		{"grpo", "grpo", true},
 		{"RL", "grpo", true},
+		{"sleep", "sleep", true},
 		{"unsloth", "", false},
 		{"video", "", false},
 	}

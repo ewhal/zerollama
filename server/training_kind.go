@@ -20,7 +20,9 @@ func normalizeTrainingJobKind(raw string) (string, error) {
 		return "run_script", nil
 	case "grpo", "rl":
 		return "grpo", nil
+	case "sleep":
+		return "sleep", nil
 	default:
-		return "", fmt.Errorf("unknown kind %q (want train|run_script|grpo|rl)", raw)
+		return "", fmt.Errorf("unknown kind %q (want train|run_script|grpo|rl|sleep)", raw)
 	}
 }

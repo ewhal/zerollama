@@ -97,6 +97,52 @@ components:
         type: string
         enum: [hit]
   schemas:
+    SleepCycleRequest:
+      type: object
+      additionalProperties: false
+      required: [namespace, idempotency_key, approved, model_name, revision, examples]
+      properties:
+        namespace: {type: string, pattern: '^[a-z0-9][a-z0-9_-]{0,63}$'}
+        idempotency_key: {type: string, minLength: 1, maxLength: 128}
+        approved: {type: boolean, const: true}
+        model_name: {type: string, maxLength: 256, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$'}
+        revision: {type: string, pattern: '^[a-f0-9]{40}$'}
+        parent_cycle:
+          type: string
+          format: uuid
+          description: Completed candidate in the same namespace with the same pinned base; not an activation request.
+        examples:
+          type: array
+          minItems: 1
+          maxItems: 512
+          items:
+            type: object
+            additionalProperties: false
+            required: [source_id, prompt, response]
+            properties:
+              source_id: {type: string, minLength: 1, maxLength: 256}
+              prompt: {type: string, minLength: 1}
+              response: {type: string, minLength: 1}
+        retention_examples:
+          type: array
+          maxItems: 128
+          description: Approved development rehearsal, separate from knowledge and held-out probes. Requires max_examples >= 4 and the same pool as the parent.
+          items:
+            $ref: '#/components/schemas/SleepCycleRequest/properties/examples/items'
+        recipe: {type: string, enum: [sft_rehearsal_v1, on_policy_distill_v1], default: sft_rehearsal_v1}
+        distill_max_tokens: {type: integer, minimum: 1, maximum: 64, default: 32, description: Only for on_policy_distill_v1.}
+        distill_weight: {type: number, exclusiveMinimum: 0, maximum: 1, default: 0.5, description: Forward KL weight; only for on_policy_distill_v1.}
+        teacher_context: {type: string, enum: [system_reference_v1, user_reference_v1], default: system_reference_v1, description: Versioned teacher conditioning; only for on_policy_distill_v1.}
+        retention_objective: {type: string, enum: ["", parent_kl_v1], default: "", description: Optional plain-prompt forward KL against the frozen parent or base. Requires on_policy_distill_v1 and nonempty retention_examples.}
+        retention_weight: {type: number, exclusiveMinimum: 0, maximum: 10, default: 1, description: Additive KL coefficient. Requires parent_kl_v1.}
+        max_steps: {type: integer, minimum: 1, maximum: 1000, default: 50}
+        learning_rate: {type: number, minimum: 0.0000001, maximum: 0.001, default: 0.0002}
+        max_length: {type: integer, minimum: 64, maximum: 2048, default: 512}
+        max_examples: {type: integer, minimum: 2, maximum: 512, default: 256}
+        seed: {type: integer, minimum: 0, default: 0}
+        use_qlora: {type: boolean, default: false}
+        export_gguf: {type: boolean, default: false}
+        export_quant: {type: string, enum: [f16, q8_0, q4_k_m], default: q4_k_m, description: Requires export_gguf. Select before training; assessment binds the resulting artifact.}
     ModelOptions:
       type: object
       description: |
@@ -4126,27 +4172,31 @@ components:
     TrainJobSubmitRequest:
       type: object
       description: >
-        Submit a GPU training / script job. Registered only when the embed
-        training worker started (`ZEROLLAMA_GPU_JOBS`, default on).
+        Submit a GPU training, experimental sleep, or script job. Registered only
+        when the embed training worker started (`ZEROLLAMA_GPU_JOBS`, default on).
       properties:
         kind:
           type: string
           description: >
             Job command. Empty / `train` / `sft` → SFT. `grpo` / `rl` → T10 GRPO.
+            `sleep` → experimental SLEEP consolidation cycle (requires `ZEROLLAMA_SLEEP=1`).
             `run_script` → video/music helper scripts. Unknown kinds are 400.
-          enum: [train, sft, run_script, grpo, rl]
+          enum: [train, sft, run_script, grpo, rl, sleep]
         payload:
           type: object
           additionalProperties: true
           description: >
             Kind-specific body (model_name, training_data / dataset, LoRA fields,
-            T7 export flags, T10 prompts/rewards, …). See docs/design/training/gpu-training.md,
-            docs/design/training/t10-grpo.md, docs/design/training/t11-recipes.md.
+            T7 export flags, T10 prompts/rewards, …). For `sleep`, use the
+            `SleepCycleRequest` schema. See docs/design/training/gpu-training.md,
+            docs/design/training/t10-grpo.md, docs/design/training/t11-recipes.md,
+            and docs/sleep-lab.md.
         priority:
           type: string
           description: >
-            `high` / `interactive` bypass idle-wait and allowed window.
-            `low` / `batch` prefer the defer queue when busy. Default `normal`.
+            `high` / `interactive` bypass idle-wait and allowed window (rejected
+            for `sleep`). `low` / `batch` prefer the defer queue when busy.
+            Default `normal`.
           enum: [high, interactive, normal, low, batch]
         slo:
           type: string
@@ -4196,6 +4246,10 @@ components:
         job_id:
           type: string
           description: Python job id, or `defer-*` while waiting for inference idle / window
+        cycle_id:
+          type: string
+          format: uuid
+          description: Durable sleep cycle ID when kind is `sleep`
         priority:
           type: string
         queued:
@@ -7759,13 +7813,17 @@ paths:
   /api/train/jobs:
     post:
       tags: [Training]
-      summary: Submit a training / GPU job
+      summary: Submit a training, experimental sleep, or GPU job
       description: |
-        Async SFT, GRPO (`kind=grpo|rl`), or `run_script`. Returns 202 with
-        `job_id`. When inference-idle / window policy defers the job, `queued`
-        is true and `job_id` is a `defer-*` id — keep polling the same id
-        (`promotedJobId` after promotion). Routes exist only when the embed
-        training worker started. Operator guide: docs/design/training/gpu-training.md.
+        Async SFT, GRPO (`kind=grpo|rl`), experimental SLEEP consolidation
+        (`kind=sleep`, requires `ZEROLLAMA_SLEEP=1` and explicit approved
+        examples; produces an unevaluated candidate without activating a
+        serving model), or `run_script`. Returns 202 with `job_id` (and
+        `cycle_id` for `sleep`). When inference-idle / window policy defers
+        the job, `queued` is true and `job_id` is a `defer-*` id — keep polling
+        the same id (`promotedJobId` after promotion). Routes exist only when
+        the embed training worker started. Operator guides:
+        docs/design/training/gpu-training.md, docs/sleep-lab.md.
       operationId: trainSubmitJob
       requestBody:
         required: true
@@ -8133,6 +8191,37 @@ paths:
           description: Missing model or not a ComfyUI image tag
         "404":
           description: Model not found
+  /api/sleep/cycles/{id}:
+    get:
+      tags: [Sleep]
+      summary: Read a durable experimental sleep cycle
+      operationId: sleepGetCycle
+      description: |
+        Returns the persisted request, replay, job ID, and outcome. Namespace is
+        an organizational key under the existing server access boundary, not a
+        tenant credential. States are submitting, queued, candidate, failed,
+        cancelled, and interrupted. Candidate does not imply an evaluation pass.
+        An optional assessment summary describes locally recorded evidence as
+        passed, rejected, stale, or invalid. The cycle remains candidate. Assessment
+        status is not activation permission; artifact_recheck_required remains true.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - name: namespace
+          in: query
+          required: true
+          schema: {type: string, pattern: '^[a-z0-9][a-z0-9_-]{0,63}$'}
+      responses:
+        '200':
+          description: Durable cycle record
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+        '400': {description: Invalid namespace or ID}
+        '404': {description: No cycle in the requested namespace}
+        '503': {description: Sleep disabled or store unavailable}
   /api/sleep/steer/cycles:
     post:
       tags: [Sleep Steering]

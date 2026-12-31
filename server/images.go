@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -580,7 +581,8 @@ func (m *Model) String() string {
 		})
 	}
 
-	for k, v := range m.Options {
+	for _, k := range slices.Sorted(maps.Keys(m.Options)) {
+		v := m.Options[k]
 		switch v := v.(type) {
 		case []any:
 			for _, s := range v {

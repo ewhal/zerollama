@@ -114,6 +114,9 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		return
 	}
 
+	if ns := sleepNamespaceFromModelRef(req.Model); ns != "" {
+		req.Options = withDefaultSleepNamespace(req.Options, ns)
+	}
 	if served, err := applyModelAlias(c, req.Model); err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -394,6 +397,11 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	// scheduleRunner so that debug chat requests never block on GPU scheduling.
 	if req.DebugRenderOnly {
 		debugMsgs := append(m.Messages, req.Messages...)
+		debugOpts, err := s.modelOptions(m, req.Options)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 		if len(req.Messages) > 0 && req.Messages[0].Role != "system" && m.System != "" {
 			debugMsgs = append([]api.Message{{Role: "system", Content: m.System}}, debugMsgs...)
 		}
@@ -409,8 +417,9 @@ func (s *Server) ChatHandler(c *gin.Context) {
 				debugTools = p.Init(req.Tools, lastMsg, req.Think)
 			}
 		}
-		// truncate=false: tokenize/detokenize are never called, opts not needed.
-		prompt, images, _, _, _, err := chatPrompt(withContinueFinal(c.Request.Context(), req.ContinueFinalMessage), m, nil, nil, debugMsgs, debugTools, req.Think, false, 0, nil)
+		// truncate=false avoids runner/tokenizer calls; opts still controls prompt
+		// additions such as output-budget guidance and must match real inference.
+		prompt, images, _, _, _, err := chatPrompt(withContinueFinal(c.Request.Context(), req.ContinueFinalMessage), m, nil, &debugOpts, debugMsgs, debugTools, req.Think, false, 0, nil)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return

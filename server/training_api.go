@@ -35,6 +35,7 @@ func (s *Server) registerTrainingRoutes(r *gin.Engine) {
 	g.GET("/status", s.trainHTTPHealth)
 	// T11c: ingest only — does not enqueue a GPU job.
 	g.POST("/recipes", s.trainHTTPRecipes)
+	r.GET("/api/sleep/cycles/:id", s.sleepHTTPStatus)
 }
 
 func (s *Server) trainHTTPSubmitJob(c *gin.Context) {
@@ -75,6 +76,18 @@ func (s *Server) trainHTTPSubmitJob(c *gin.Context) {
 		Slurm:       req.Slurm,
 	})
 	if err != nil {
+		if errors.Is(err, errSleepDisabled) {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, errSleepConflict) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, errTrainingInput) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 		if errors.Is(err, slurm.ErrBadRequest) || errors.Is(err, slurm.ErrRejected) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
@@ -103,6 +116,9 @@ func (s *Server) trainHTTPSubmitJob(c *gin.Context) {
 		return
 	}
 	out := gin.H{"job_id": res.JobID, "priority": res.Priority.String()}
+	if res.CycleID != "" {
+		out["cycle_id"] = res.CycleID
+	}
 	if res.Queued {
 		out["queued"] = true
 		out["state"] = "waiting_for_inference_idle"

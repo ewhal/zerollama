@@ -72,6 +72,9 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		return
 	}
 
+	if ns := sleepNamespaceFromModelRef(req.Model); ns != "" {
+		req.Options = withDefaultSleepNamespace(req.Options, ns)
+	}
 	if served, err := applyModelAlias(c, req.Model); err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return

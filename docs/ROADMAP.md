@@ -96,6 +96,8 @@ Moved to [training-and-scheduling.md](roadmaps/training-and-scheduling.md#slurm)
 
 Moved to [training-and-scheduling.md](roadmaps/training-and-scheduling.md#gpu-training-fine-tuning).
 
+**SLEEP lab (experimental, Nov 2026):** manual approved-example rehearsal via `kind: "sleep"`, durable cycle records, cumulative adapters, candidate-only GGUF export, HF/lab-server probe execution, retention scoring, immutable artifact-bound assessments, and explicit local promotion/rollback via versioned sleep aliases. CPU coverage is in place; GPU retention/export sign-off, on-policy distillation, memory experts, and automated activation remain pending. [Operator guide](./sleep-lab.md) · [implementation ladder](./sleep-continual-learning.md) · [findings](./sleep-lab-findings.md).
+
 ### Phases (training track)
 
 Moved to [training-and-scheduling.md](roadmaps/training-and-scheduling.md#phases-training-track).

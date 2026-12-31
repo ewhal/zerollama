@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -785,5 +786,166 @@ func TestSleepSteerEnrichmentAndActivateDigestMismatch(t *testing.T) {
 	})
 	if w.Code != http.StatusConflict {
 		t.Fatalf("activate with mismatched blob_digest status = %d, want 409; body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestSleepSteerSlowPromotionResetBridge(t *testing.T) {
+	// Verify sleep/<ns> namespace extraction and default option propagation.
+	for _, tc := range []struct {
+		ref  string
+		want string
+	}{
+		{"sleep/ops", "ops"},
+		{"  sleep/ops_1-2  ", "ops_1-2"},
+		{"sleep/", ""},
+		{"sleep/../bad", ""},
+		{"sleep/ops:latest", ""},
+		{"sleep-11111111-2222-3333-4444-555555555555:latest", ""},
+		{"qwen3:8b", ""},
+	} {
+		if got := sleepNamespaceFromModelRef(tc.ref); got != tc.want {
+			t.Fatalf("sleepNamespaceFromModelRef(%q) = %q, want %q", tc.ref, got, tc.want)
+		}
+	}
+	defaulted := withDefaultSleepNamespace(nil, "ops")
+	if defaulted["sleep_namespace"] != "ops" {
+		t.Fatalf("withDefaultSleepNamespace(nil, ops) = %+v", defaulted)
+	}
+	preserved := withDefaultSleepNamespace(map[string]any{"sleep_namespace": "custom"}, "ops")
+	if preserved["sleep_namespace"] != "custom" {
+		t.Fatalf("withDefaultSleepNamespace overwrote explicit namespace: %+v", preserved)
+	}
+
+	modelsDir := t.TempDir()
+	t.Setenv("OLLAMA_MODELS", modelsDir)
+
+	s := &Server{}
+	store, err := s.sleepSteerStore()
+	if err != nil {
+		t.Fatalf("sleepSteerStore: %v", err)
+	}
+
+	// Activate a fast-memory steering cycle in namespace "ops".
+	cyc, _, err := store.CreateCycle(sleepsteer.CreateCycleRequest{
+		Namespace:  "ops",
+		ModelName:  "qwen3:8b",
+		BlobDigest: "sha256:base-weights-v1",
+		Neurons: []api.NeuronPushRequest{
+			{Layer: sleepSteerIntPtr(9), N: sleepSteerIntPtr(7601), Raw: sleepSteerFloat32Ptr(0.35), Mode: api.NeuronModeAdd},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCycle: %v", err)
+	}
+	if _, err := store.Activate("ops", cyc.CycleID, true); err != nil {
+		t.Fatalf("Activate: %v", err)
+	}
+
+	activePath := filepath.Join(modelsDir, "sleep-steer", "ops", "active.json")
+	if _, err := os.Stat(activePath); err != nil {
+		t.Fatalf("expected active.json at %s: %v", activePath, err)
+	}
+
+	baseModel := &Model{
+		Name:             "registry.ollama.ai/library/qwen3:8b",
+		ShortName:        "qwen3:8b",
+		WeightBlobDigest: "sha256:base-weights-v1",
+	}
+
+	// Sanity check: active fast-memory steering injects before slow-memory promotion.
+	opts, err := s.modelOptions(baseModel, map[string]any{"sleep_namespace": "ops"})
+	if err != nil {
+		t.Fatalf("modelOptions before promotion: %v", err)
+	}
+	if len(opts.Neurons) != 1 || *opts.Neurons[0].Layer != 9 || *opts.Neurons[0].N != 7601 {
+		t.Fatalf("expected L9.N7601 before promotion, got %+v", opts.Neurons)
+	}
+
+	// Strict blob_digest guard: a newly promoted slow-memory checkpoint NEVER
+	// inherits stale fast-memory steering vectors from an older weight digest,
+	// nor when its weight digest is missing.
+	promotedModel := &Model{
+		Name:             "registry.ollama.ai/library/sleep-11111111-2222-3333-4444-555555555555:latest",
+		ShortName:        "sleep-11111111-2222-3333-4444-555555555555:latest",
+		WeightBlobDigest: "sha256:promoted-weights-v2",
+	}
+	opts, err = s.modelOptions(promotedModel, map[string]any{"sleep_namespace": "ops"})
+	if err != nil {
+		t.Fatalf("modelOptions promoted model: %v", err)
+	}
+	if len(opts.Neurons) != 0 {
+		t.Fatalf("promoted slow-memory checkpoint inherited stale steering: %+v", opts.Neurons)
+	}
+	promotedNoDigest := &Model{
+		Name:      "sleep/ops",
+		ShortName: "sleep/ops",
+	}
+	opts, err = s.modelOptions(promotedNoDigest, nil)
+	if err != nil {
+		t.Fatalf("modelOptions promoted no-digest model: %v", err)
+	}
+	if len(opts.Neurons) != 0 {
+		t.Fatalf("slow-memory model without digest must fail closed, got %+v", opts.Neurons)
+	}
+
+	// Simulate slow-memory promotion writing the reset JSON to active.json.
+	resetPayload := map[string]any{
+		"namespace":          "ops",
+		"active_cycle_id":    "",
+		"neurons":            []any{},
+		"previous_cycle_ids": []string{cyc.CycleID},
+		"reset_reason":       "slow-memory sleep promotion of cycle 11111111-2222-3333-4444-555555555555",
+	}
+	rawReset, err := json.MarshalIndent(resetPayload, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal reset payload: %v", err)
+	}
+	if err := os.WriteFile(activePath, rawReset, 0o644); err != nil {
+		t.Fatalf("write reset active.json: %v", err)
+	}
+
+	// Store and modelOptions must immediately reflect the cleared fast-memory profile.
+	gotActive, err := store.GetActive("ops")
+	if err != nil || gotActive != nil {
+		t.Fatalf("GetActive(ops) after slow promotion reset = (%+v, %v), want (nil, nil)", gotActive, err)
+	}
+	gotForModel, err := store.ActiveForModel("ops", "qwen3:8b", "sha256:base-weights-v1")
+	if err != nil || gotForModel != nil {
+		t.Fatalf("ActiveForModel(ops) after slow promotion reset = (%+v, %v), want (nil, nil)", gotForModel, err)
+	}
+	opts, err = s.modelOptions(baseModel, map[string]any{"sleep_namespace": "ops"})
+	if err != nil {
+		t.Fatalf("modelOptions after slow promotion reset: %v", err)
+	}
+	if len(opts.Neurons) != 0 {
+		t.Fatalf("expected 0 neurons after slow promotion reset, got %+v", opts.Neurons)
+	}
+
+	// Reset profile preserves previous_cycle_ids and reset_reason on disk; Rollback
+	// reports ErrNothingToRollback while cleared, and the preserved prior cycle
+	// remains inspectable and re-activatable if an operator wants to restore it.
+	rawDisk, err := os.ReadFile(activePath)
+	if err != nil {
+		t.Fatalf("read active.json: %v", err)
+	}
+	var diskProfile sleepsteer.ActiveProfile
+	if err := json.Unmarshal(rawDisk, &diskProfile); err != nil {
+		t.Fatalf("unmarshal active.json: %v", err)
+	}
+	if len(diskProfile.PreviousCycleIDs) != 1 || diskProfile.PreviousCycleIDs[0] != cyc.CycleID {
+		t.Fatalf("expected preserved previous_cycle_ids=[%s], got %+v", cyc.CycleID, diskProfile.PreviousCycleIDs)
+	}
+	if diskProfile.ResetReason == "" {
+		t.Fatalf("expected non-empty reset_reason on disk")
+	}
+	if _, err := store.Rollback("ops"); !errors.Is(err, sleepsteer.ErrNothingToRollback) {
+		t.Fatalf("Rollback(ops) after reset = %v, want ErrNothingToRollback", err)
+	}
+	prior, err := store.GetCycle("ops", cyc.CycleID)
+	if err != nil || prior.CycleID != cyc.CycleID {
+		t.Fatalf("prior cycle lost after reset: (%+v, %v)", prior, err)
+	}
+	if restored, err := store.Activate("ops", cyc.CycleID, true); err != nil || restored.ActiveCycleID != cyc.CycleID {
+		t.Fatalf("re-activating preserved prior cycle failed: (%+v, %v)", restored, err)
 	}
 }

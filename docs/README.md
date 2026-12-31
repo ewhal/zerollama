@@ -87,6 +87,7 @@ How it works and why. These are the deep notes; use a capability page for the wo
 * [Serving](./design/serving/README.md) — runtime, llama.cpp, phases, admission, and GPU profiles.
 * [Surfaces](./design/surfaces/README.md) — decisions, extract, Hermes, cloud, routing, and remote storage.
 * [Training](./design/training/README.md) — GPU training, queue policy, fleet, and Slurm.
+* [SLEEP manual consolidation lab](./sleep-lab.md) — experimental approved-example rehearsal, durable cycles, candidate adapters/GGUF export, and offline retention gates. [Implementation plan](./sleep-continual-learning.md) covers later distillation, activation, and memory experts; [findings](./sleep-lab-findings.md).
 * [Media](./design/media/README.md) — video, music, image, mesh, and voice.
 * [Apple](./design/apple/README.md) — Metal, MLX, UMA, and the ANE hooks that are not lab-only research.
 

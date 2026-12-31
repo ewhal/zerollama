@@ -86,15 +86,13 @@ Once a cycle passes the retention gate:
 
 ```text
 $OLLAMA_MODELS/sleep-steer/
-├── namespaces/
-│   └── <namespace>/
-│       ├── active/
-│       │   └── <model-key>.json        # active profile + blob_digest + prev_cycle_id (atomic rename)
-│       └── cycles/
-│           └── <cycle-id>.json         # immutable candidate profile + provenance + assessment result
+└── <namespace>/
+    ├── active.json                     # active profile + blob_digest + previous_cycle_ids (atomic rename)
+    └── cycles/
+        └── <cycle-id>.json             # candidate/assessed/active profile + provenance + assessment result
 ```
 
-All files are KB-sized JSON. Removing or resetting `active/<model-key>.json` immediately returns inference to unsteered weights without touching `$OLLAMA_MODELS/blobs/`.
+All files are KB-sized JSON. Removing or resetting `<namespace>/active.json` immediately returns inference to unsteered weights without touching `$OLLAMA_MODELS/blobs/`. Promoting or rolling back a slow-memory SLEEP cycle in `training_sleep_activation.py` automatically resets `<namespace>/active.json` for the matching namespace while preserving `previous_cycle_ids` and `cycles/*.json` for audit.
 
 ### Merge precedence with per-request `options.neurons`
 

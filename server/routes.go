@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -123,6 +124,9 @@ type Server struct {
 	requestLogger *inferenceRequestLogger
 	training      *trainingworker.Client
 	trainingDefer *trainingDeferQueue
+	sleepOnce     sync.Once
+	sleepStore    *sleepCycleStore
+	sleepErr      error
 	// gpuJobsErr is why Start failed while ZEROLLAMA_GPU_JOBS is on. Video and music
 	// 503s repeat it. An empty string with a nil client means the flag is off.
 	gpuJobsErr string
@@ -1529,7 +1533,8 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 
 	var params []string
 	cs := 30
-	for k, v := range m.Options {
+	for _, k := range slices.Sorted(maps.Keys(m.Options)) {
+		v := m.Options[k]
 		switch val := v.(type) {
 		case []any:
 			for _, nv := range val {

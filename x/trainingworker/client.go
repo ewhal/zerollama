@@ -57,6 +57,7 @@ type SubmitResponse struct {
 	JobID    string
 	Queued   bool
 	Priority string // resolved tier label (normal|low|high); empty if unset by handler
+	CycleID  string
 }
 
 // SubmitHandler implements server-side idle-wait and defer-queue policy.
@@ -213,6 +214,9 @@ func (c *Client) SubmitTrainingJobDirect(ctx context.Context, kind string, paylo
 }
 
 func (c *Client) submitTrainingDirect(ctx context.Context, kind string, payload json.RawMessage) (string, error) {
+	if kind != "train" && kind != "run_script" && kind != "grpo" && kind != "sleep" {
+		return "", fmt.Errorf("unknown training kind %q", kind)
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -595,6 +599,9 @@ func (c *Client) handlePublicRequest(ctx context.Context, req map[string]any) ma
 			return map[string]any{"status": "error", "error": err.Error()}
 		}
 		out := map[string]any{"status": "ok", "job_id": sub.JobID, "message": "queued"}
+		if sub.CycleID != "" {
+			out["cycle_id"] = sub.CycleID
+		}
 		if sub.Priority != "" {
 			out["priority"] = sub.Priority
 		}

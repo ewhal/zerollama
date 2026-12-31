@@ -35,6 +35,10 @@ func (s *Server) AliasesHandler(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "name and target are required"})
 		return
 	}
+	if strings.HasPrefix(name, "sleep/") || strings.HasPrefix(target, "sleep/") {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "sleep/ aliases are reserved for assessed deployments"})
+		return
+	}
 	if name == target {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "alias cannot point to itself"})
 		return

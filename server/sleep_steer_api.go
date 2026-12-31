@@ -416,15 +416,87 @@ func sleepSteerOptionDisabled(requestOpts map[string]any) bool {
 	return false
 }
 
-func sleepSteerOptionNamespace(requestOpts map[string]any) string {
-	if requestOpts != nil {
-		if ns, ok := requestOpts["sleep_namespace"].(string); ok && strings.TrimSpace(ns) != "" {
+// sleepNamespaceFromModelRef extracts <ns> when modelRef is a valid "sleep/<ns>"
+// slow-memory alias; otherwise returns "".
+func sleepNamespaceFromModelRef(modelRef string) string {
+	ref := strings.TrimSpace(modelRef)
+	if !strings.HasPrefix(ref, "sleep/") {
+		return ""
+	}
+	ns := strings.TrimPrefix(ref, "sleep/")
+	if ns == "" || !sleepNamespace.MatchString(ns) {
+		return ""
+	}
+	if _, err := sleepsteer.ValidateNamespace(ns); err != nil {
+		return ""
+	}
+	return ns
+}
+
+func sleepSteerExplicitNamespace(requestOpts map[string]any) string {
+	if requestOpts == nil {
+		return ""
+	}
+	if ns, ok := requestOpts["sleep_namespace"].(string); ok && strings.TrimSpace(ns) != "" {
+		return strings.TrimSpace(ns)
+	}
+	if z, ok := requestOpts["zerollama"].(map[string]any); ok {
+		if ns, ok := z["sleep_namespace"].(string); ok && strings.TrimSpace(ns) != "" {
 			return strings.TrimSpace(ns)
 		}
-		if z, ok := requestOpts["zerollama"].(map[string]any); ok {
-			if ns, ok := z["sleep_namespace"].(string); ok && strings.TrimSpace(ns) != "" {
-				return strings.TrimSpace(ns)
-			}
+	}
+	return ""
+}
+
+// withDefaultSleepNamespace returns a shallow copy of requestOpts with
+// sleep_namespace set to ns when the caller did not explicitly provide one.
+func withDefaultSleepNamespace(requestOpts map[string]any, ns string) map[string]any {
+	if ns == "" || sleepSteerExplicitNamespace(requestOpts) != "" {
+		return requestOpts
+	}
+	out := make(map[string]any, len(requestOpts)+1)
+	for k, v := range requestOpts {
+		out[k] = v
+	}
+	out["sleep_namespace"] = ns
+	return out
+}
+
+func sleepSteerOptionNamespace(requestOpts map[string]any) string {
+	if ns := sleepSteerExplicitNamespace(requestOpts); ns != "" {
+		return ns
+	}
+	return sleepsteer.DefaultNamespace
+}
+
+func isSlowSleepCheckpointModel(m *Model) bool {
+	if m == nil {
+		return false
+	}
+	for _, candidate := range []string{strings.TrimSpace(m.Name), strings.TrimSpace(m.ShortName)} {
+		if candidate == "" {
+			continue
+		}
+		if strings.HasPrefix(candidate, "sleep-") || strings.HasPrefix(candidate, "sleep/") {
+			return true
+		}
+		if idx := strings.LastIndex(candidate, "/"); idx >= 0 && strings.HasPrefix(candidate[idx+1:], "sleep-") {
+			return true
+		}
+	}
+	return false
+}
+
+func sleepSteerResolveNamespace(model *Model, requestOpts map[string]any) string {
+	if ns := sleepSteerExplicitNamespace(requestOpts); ns != "" {
+		return ns
+	}
+	if model != nil {
+		if ns := sleepNamespaceFromModelRef(model.ShortName); ns != "" {
+			return ns
+		}
+		if ns := sleepNamespaceFromModelRef(model.Name); ns != "" {
+			return ns
 		}
 	}
 	return sleepsteer.DefaultNamespace
@@ -439,9 +511,15 @@ func (s *Server) injectSleepSteerOptions(model *Model, requestOpts map[string]an
 		modelName := strings.TrimSpace(model.Name)
 		shortName := strings.TrimSpace(model.ShortName)
 		blobDigest := strings.TrimSpace(model.WeightBlobDigest)
-		if modelName != "" || shortName != "" || blobDigest != "" {
+		slowCheckpoint := isSlowSleepCheckpointModel(model)
+
+		// Slow-memory promoted checkpoints (sleep/<ns> or sleep-<cycle>:latest)
+		// require a strict non-empty blob_digest match so a newly promoted weight
+		// checkpoint never inherits stale fast-memory steering vectors from an
+		// older weight digest.
+		if (!slowCheckpoint && (modelName != "" || shortName != "" || blobDigest != "")) || (slowCheckpoint && blobDigest != "") {
 			if store, err := s.sleepSteerStore(); err == nil && store != nil {
-				ns := sleepSteerOptionNamespace(requestOpts)
+				ns := sleepSteerResolveNamespace(model, requestOpts)
 				var active *sleepsteer.ActiveProfile
 				if modelName != "" || blobDigest != "" {
 					active, err = store.ActiveForModel(ns, modelName, blobDigest)
@@ -454,6 +532,9 @@ func (s *Server) injectSleepSteerOptions(model *Model, requestOpts map[string]an
 					if err != nil {
 						return err
 					}
+				}
+				if slowCheckpoint && active != nil && (strings.TrimSpace(active.BlobDigest) == "" || strings.TrimSpace(active.BlobDigest) != blobDigest) {
+					active = nil
 				}
 				if active != nil && len(active.Neurons) > 0 {
 					merged, err := sleepsteer.MergeNeuronRequests(active.Neurons, opts.Neurons)

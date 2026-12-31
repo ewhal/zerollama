@@ -1,0 +1,45 @@
+{{- $firstSystem := false -}}
+{{- if .Messages }}{{ $firstSystem = eq (index .Messages 0).Role "system" }}{{ end -}}
+<|im_start|>system
+{{ if $firstSystem }}{{ (index .Messages 0).Content }}{{ else }}You are Qwen, created by Alibaba Cloud. You are a helpful assistant.{{ end }}{{ if .Tools }}
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>{{ range .Tools }}
+{{ json . }}{{ end }}
+</tools>
+
+For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+<tool_call>
+{"name": <function-name>, "arguments": <args-json-object>}
+</tool_call>{{ end }}<|im_end|>
+{{ $inTool := false -}}
+{{ range $i, $message := .Messages -}}
+{{ if eq .Role "tool" -}}
+{{ if not $inTool }}<|im_start|>user{{ $inTool = true }}{{ end }}
+<tool_response>
+{{ .Content }}
+</tool_response>
+{{- else -}}
+{{ if $inTool }}<|im_end|>
+{{ $inTool = false }}{{ end -}}
+{{ if not (and $firstSystem (eq $i 0)) -}}
+{{ if and (eq .Role "assistant") .ToolCalls -}}
+<|im_start|>assistant{{ if .Content }}
+{{ .Content }}{{ end }}{{ range .ToolCalls }}
+<tool_call>
+{"name": {{ json .Function.Name }}, "arguments": {{ .Function.Arguments }}}
+</tool_call>{{ end }}<|im_end|>
+{{ else -}}
+<|im_start|>{{ .Role }}
+{{ .Content }}<|im_end|>
+{{ end -}}
+{{ end -}}
+{{ end -}}
+{{ end -}}
+{{ if $inTool }}<|im_end|>
+{{ end -}}
+<|im_start|>assistant

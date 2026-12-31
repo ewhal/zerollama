@@ -27,13 +27,32 @@ type TrainingSubmitOptions struct {
 type TrainingSubmitResult struct {
 	JobID      string
 	Queued     bool
+	CycleID    string
 	Priority   TrainingPriority // resolved tier (T6b echo for operators / automation)
 	SlurmJobID string
 	State      string
 	Scheduler  string // "slurm" when the payload runs under sbatch
 }
 
+var errTrainingInput = errors.New("invalid training request")
+
 func (s *Server) submitTrainingJob(
+	ctx context.Context,
+	kind string,
+	payload json.RawMessage,
+	opts TrainingSubmitOptions,
+) (TrainingSubmitResult, error) {
+	normKind, err := normalizeTrainingJobKind(kind)
+	if err != nil {
+		return TrainingSubmitResult{}, fmt.Errorf("%w: %v", errTrainingInput, err)
+	}
+	if normKind == "sleep" {
+		return s.submitSleepJob(ctx, payload, opts)
+	}
+	return s.submitTrainingJobRaw(ctx, normKind, payload, opts)
+}
+
+func (s *Server) submitTrainingJobRaw(
 	ctx context.Context,
 	kind string,
 	payload json.RawMessage,
@@ -305,5 +324,6 @@ func (s *Server) handleTrainingSubmitRequest(
 		JobID:    res.JobID,
 		Queued:   res.Queued,
 		Priority: res.Priority.String(),
+		CycleID:  res.CycleID,
 	}, nil
 }

@@ -134,13 +134,12 @@ def _job_to_dict(job) -> dict:
         metrics = getattr(job, "progress_metrics", None)
     out = {
         "jobId": jid,
-        "kind": (
-            "JOB_KIND_TRAIN"
-            if cmd == "train"
-            else "JOB_KIND_GRPO"
-            if cmd == "grpo"
-            else "JOB_KIND_RUN_SCRIPT"
-        ),
+        "kind": {
+            "train": "JOB_KIND_TRAIN",
+            "grpo": "JOB_KIND_GRPO",
+            "sleep": "JOB_KIND_SLEEP",
+            "run_script": "JOB_KIND_RUN_SCRIPT",
+        }.get(cmd, "JOB_KIND_UNKNOWN"),
         "status": st,
         "progress": progress,
         "progressMessage": pmsg,
@@ -198,8 +197,10 @@ class _TrainingShimAPI:
             cmd = "run_script"
         elif k in ("grpo", "rl"):
             cmd = "grpo"
+        elif k == "sleep":
+            cmd = "sleep"
         else:
-            return {"error": f"unknown kind {kind!r} (want train|run_script|grpo|rl)"}
+            return {"error": f"unknown kind {kind!r} (want train|run_script|grpo|rl|sleep)"}
         try:
             data = json.loads(payload_json) if payload_json else {}
         except json.JSONDecodeError as e:

@@ -277,6 +277,16 @@ func TestChatDebugRenderOnly(t *testing.T) {
 		expectNumImages int
 	}{
 		{
+			name: "chat debug includes output budget guidance",
+			request: api.ChatRequest{
+				Model:           "test-model",
+				Messages:        []api.Message{{Role: "user", Content: "Hello"}},
+				Options:         map[string]any{"num_predict": 128},
+				DebugRenderOnly: true,
+			},
+			expectTemplate: "user: Hello\n\n" + api.OutputBudgetGuidance + "\n",
+		},
+		{
 			name: "chat debug render only enabled",
 			request: api.ChatRequest{
 				Model: "test-model",
