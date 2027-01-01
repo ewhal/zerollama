@@ -1,0 +1,1306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zerollama <dev@zerollama.local>
+Date: Fri, 1 Jan 2027 20:40:02 +1000
+Subject: [PATCH] llama: native DCA hparams, flash-attn LSE export, masks, and
+ moshi
+
+Topic-squashed from b13665 quilt commits: 0045, 0068, 0070, 0072, 0074, 0076, 0104, 0133, 0175
+---
+ ggml/include/ggml.h                  |  11 ++
+ ggml/src/ggml-cpu/ops.cpp            |   7 +
+ ggml/src/ggml-cuda/fattn-common.cuh  |  44 ++++-
+ ggml/src/ggml-cuda/fattn-mma-f16.cuh |  50 +++++-
+ ggml/src/ggml-cuda/fattn-tile.cuh    |   2 +-
+ ggml/src/ggml-cuda/fattn-vec.cuh     |   2 +-
+ ggml/src/ggml-cuda/fattn.cu          |  71 ++++++--
+ ggml/src/ggml-cuda/ggml-cuda.cu      |   8 +
+ ggml/src/ggml.c                      |  25 +++
+ gguf-py/gguf/gguf_writer.py          |   9 +
+ src/llama-arch.cpp                   |   3 +
+ src/llama-arch.h                     |   4 +
+ src/llama-context.cpp                |   8 +
+ src/llama-dca.h                      |  84 +++++++++
+ src/llama-graph.cpp                  | 243 +++++++++++++++++++++++++++
+ src/llama-graph.h                    |  64 +++++++
+ src/llama-hparams.h                  |  13 ++
+ src/llama-kv-cache.cpp               |  70 ++++++++
+ src/llama-kv-cache.h                 |   2 +
+ src/llama-model.cpp                  |  25 +++
+ src/models/models.h                  |   4 +
+ src/models/moshi.cpp                 |   1 +
+ src/models/qwen2.cpp                 |  69 ++++++--
+ 23 files changed, 778 insertions(+), 41 deletions(-)
+ create mode 100644 src/llama-dca.h
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 9b4a3d6..24a5b20 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2374,6 +2374,17 @@ extern "C" {
+             struct ggml_tensor * bias_idxs),
+             "use ggml_flash_attn_ext_set_bias instead");
+ 
++    // Attach F32 LSE output tensor to FLASH_ATTN_EXT.
++    // Stored on src[8]. src[4] is sinks, src[5] is kv_rows, src[6]/src[7] are indexed bias.
++    // Shape must be [1, n_tokens, n_head, n_stream] (matches CUDA meta→LSE write order).
++    // FA dst is [head_dim, n_head, n_tokens, n_stream]; permute LSE to [1,n_head,n_tokens,n_stream] for broadcast.
++    GGML_API void ggml_flash_attn_ext_set_lse(
++            struct ggml_tensor * a,
++            struct ggml_tensor * lse);
++
++    GGML_API struct ggml_tensor * ggml_flash_attn_ext_get_lse(
++            const struct ggml_tensor * a);
++
+     // TODO: needs to be adapted to ggml_flash_attn_ext
+     GGML_API struct ggml_tensor * ggml_flash_attn_back(
+             struct ggml_context * ctx,
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 415c16b..7f21431 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -9598,6 +9598,13 @@ static void ggml_flash_attn_ext_reduce_partials(
+             const float S_inv = 1.0f / S_final;
+             ggml_vec_scale_f32(DV, VKQ_final, S_inv);
+         }
++
++        const ggml_tensor * lse = dst->src[8];
++        if (lse) {
++            float * lse_row = (float *) ((char *) lse->data + q_head*lse->nb[1]);
++            *lse_row = M_final + logf(fmaxf(S_final, 1e-20f));
++        }
++
+         // iq1=0, iq3=0 for decode
+         memcpy((char *) dst->data + (0*ne2*ne1 + q_head + 0*ne1)*nb1, VKQ_final, nb1);
+     }
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 6c1ec0b..7466b28 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -744,7 +744,9 @@ template <int ncols1>
+ void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33);
+ 
+ template <int DV>
+-void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks);
++void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, float * dst_lse, int parallel_blocks);
++
++void launch_fattn_meta_to_lse(const ggml_cuda_kernel_launch_params & params, const float2 * meta, float * lse, int ne01, int ne02);
+ 
+ template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
+ void launch_fattn(
+@@ -775,6 +777,9 @@ void launch_fattn(
+ 
+     ggml_tensor * KQV = dst;
+ 
++    const bool export_lse = KQV->src[8] != nullptr;
++    float    * lse_out    = export_lse ? (float *) KQV->src[8]->data : nullptr;
++
+     GGML_ASSERT(Q->type == GGML_TYPE_F32);
+     GGML_ASSERT(KQV->type == GGML_TYPE_F32);
+ 
+@@ -976,7 +981,11 @@ void launch_fattn(
+         };
+ 
+         const int  max_blocks   = max_blocks_per_sm*nsm;
+-        const bool use_stream_k = should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
++        bool use_stream_k = should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
++
++        if (export_lse) {
++            use_stream_k = false;
++        }
+ 
+         blocks_num.x = ntiles_dst;
+         blocks_num.y = 1;
+@@ -998,7 +1007,9 @@ void launch_fattn(
+             blocks_num.x = nblocks_stream_k;
+         }
+ 
+-        if (ntiles_dst % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
++        if (export_lse) {
++            dst_tmp_meta.alloc(ggml_nrows(KQV));
++        } else if (ntiles_dst % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
+             dst_tmp_meta.alloc((size_t(blocks_num.x) * ncols * (2 + DV/2)));
+         }
+     } else {
+@@ -1034,9 +1045,20 @@ void launch_fattn(
+         if (parallel_blocks > 1) {
+             dst_tmp.alloc(parallel_blocks*ggml_nelements(KQV));
+             dst_tmp_meta.alloc(parallel_blocks*ggml_nrows(KQV));
++        } else if (export_lse) {
++            dst_tmp_meta.alloc(ggml_nrows(KQV));
+         }
+     }
+ 
++    float2 * dst_meta_ptr = nullptr;
++    if (export_lse) {
++        dst_meta_ptr = dst_tmp_meta.ptr;
++    } else if (!stream_k && parallel_blocks > 1) {
++        dst_meta_ptr = dst_tmp_meta.ptr;
++    } else if (stream_k && dst_tmp_meta.ptr != nullptr) {
++        dst_meta_ptr = dst_tmp_meta.ptr;
++    }
++
+     float scale         = 1.0f;
+     float max_bias      = 0.0f;
+     float logit_softcap = 0.0f;
+@@ -1069,7 +1091,7 @@ void launch_fattn(
+         sinks ? ((const float *) sinks->data) : nullptr,
+         KV_max.ptr,
+         kv_rows ? (const int *) kv_rows->data : nullptr,
+-        !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
++        !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_meta_ptr,
+         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+         Q->ne[0], ne01, Q->ne[2], Q->ne[3],
+         int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
+@@ -1125,6 +1147,13 @@ void launch_fattn(
+                  Q->ne[1], Q->ne[2], gqa_ratio, total_work,
+                  fd_k_j_z_ne12, fd_k_j_z, fd_k_j, fd_k);
+         }
++
++        if (export_lse && dst_tmp_meta.ptr != nullptr) {
++            const dim3 blocks_num_lse(Q->ne[1], Q->ne[2], Q->ne[3]);
++            const dim3 block_dim_lse(1, 1, 1);
++            const ggml_cuda_kernel_launch_params launch_params_lse = ggml_cuda_kernel_launch_params(blocks_num_lse, block_dim_lse, 0, main_stream);
++            launch_fattn_meta_to_lse(launch_params_lse, dst_tmp_meta.ptr, lse_out, Q->ne[1], Q->ne[2]);
++        }
+     } else if (parallel_blocks > 1) {
+         const dim3 block_dim_combine(DV, 1, 1);
+         const dim3 blocks_num_combine(Q->ne[1], Q->ne[2], Q->ne[3]);
+@@ -1132,7 +1161,12 @@ void launch_fattn(
+ 
+         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
+         launch_fattn_combine_results<DV>(launch_params,
+-            dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
++            dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, lse_out, parallel_blocks);
++    } else if (export_lse && dst_tmp_meta.ptr != nullptr) {
++        const dim3 blocks_num_lse(Q->ne[1], Q->ne[2], Q->ne[3]);
++        const dim3 block_dim_lse(1, 1, 1);
++        const ggml_cuda_kernel_launch_params launch_params_lse = ggml_cuda_kernel_launch_params(blocks_num_lse, block_dim_lse, 0, main_stream);
++        launch_fattn_meta_to_lse(launch_params_lse, dst_tmp_meta.ptr, lse_out, Q->ne[1], Q->ne[2]);
+     }
+     CUDA_CHECK(cudaGetLastError());
+ }
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index 892f959..d52cfe7 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -1286,6 +1286,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         const int stride_V,
+         const int stride_mask,
+         const fattn_bias_indexed bias,
++        const int sequence,
++        const int zt_Q,
+         const int jt,
+         const int zt_gqa,
+         const int kb0_start,
+@@ -1931,11 +1933,48 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+             __syncthreads();
+         }
+     }
++
++    if (dstk_fixup != nullptr && !needs_fixup && !is_fixup && np == 1) {
++        int jc;
++        int col;
++        bool thread_should_write;
++
++        if constexpr (cols_per_warp == 8) {
++            const int jc_cwmo = (threadIdx.x % (2*T_C_VKQ::J)) / T_C_VKQ::J;
++            jc = threadIdx.y*(2*T_C_VKQ::J) + jc_cwmo;
++            col = jc_cwmo;
++            thread_should_write = threadIdx.x < 2*T_C_VKQ::J;
++        } else {
++#if defined(TURING_MMA_AVAILABLE)
++            jc = threadIdx.y*cols_per_warp + T_C_VKQ::get_i(threadIdx.x % 4);
++            col = threadIdx.x % cols_per_thread;
++            thread_should_write = threadIdx.x % 4 < cols_per_thread;
++#elif defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
++            jc = threadIdx.y*cols_per_warp + T_C_VKQ::get_i(0);
++            col = 0;
++            thread_should_write = threadIdx.x / 16 < cols_per_thread;
++#else // Volta
++            jc = threadIdx.y*cols_per_warp + T_C_KQ::get_i(threadIdx.x & 2);
++            col = (threadIdx.x & 2) / 2;
++            thread_should_write = T_C_KQ::J == 8 || T_C_KQ::get_j(threadIdx.x & 2) < 8;
++#endif
++        }
++
++        if (thread_should_write && jc < ncols) {
++            const int j_dst = jc / ncols2;
++            const int c_dst = jc % ncols2;
++            if (!((ncols1 > 1 && jt*ncols1 + j_dst >= int(ne01.z)) ||
++                  (ncols2 > 1 && zt_gqa*ncols2 + c_dst >= gqa_ratio))) {
++                const int row = (sequence*int(ne01.z) + jt*ncols1 + j_dst)*ne02 + zt_Q + c_dst;
++                dstk_fixup[row] = make_float2(KQ_max[col], KQ_rowsum[col]);
++            }
++        }
++    }
+ #else
+     GGML_UNUSED_VARS(Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dstk_fixup,
+         scale, slope, logit_softcap, ne01, ne02, gqa_ratio,
+         stride_Q1, stride_Q2, stride_K, stride_V, stride_mask,
+-        bias, jt, kb0_start, kb0_stop, kb0_max);
++        bias, sequence, zt_Q, jt, zt_gqa, kb0_start, kb0_stop, kb0_max);
+     NO_DEVICE_CODE;
+ #endif // defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+ }
+@@ -2137,12 +2176,14 @@ static __global__ void flash_attn_ext_f16(
+             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
+             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V>
+                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+-                 ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, head_bias, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);
++                 ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, head_bias,
++                 sequence, zt_Q, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);
+         } else {
+             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
+             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V>
+                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+-                 ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, head_bias, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);
++                 ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, head_bias,
++                 sequence, zt_Q, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);
+         }
+ 
+         kbc += iter_k;
+@@ -2191,7 +2232,8 @@ static __global__ void flash_attn_ext_f16(
+     constexpr bool needs_fixup = false;
+     flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V>
+         (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+-         ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, head_bias, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);
++         ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, head_bias,
++         sequence, zt_Q, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);
+ #else
+     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
+         max_bias, m0, m1, n_head_log2, logit_softcap,
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 4358ddc..d754e2d 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -1160,7 +1160,7 @@ static __global__ void flash_attn_tile(
+         }
+ #endif // FAST_FP16_AVAILABLE
+ 
+-        if (gridDim.y != 1 && threadIdx.x == 0) {
++        if (dst_meta != nullptr && threadIdx.x == 0) {
+             dst_meta[j_dst_unrolled] = make_float2(KQ_max[jc0], KQ_sum[jc0]);
+         }
+     }
+diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
+index a772114..323957b 100644
+--- a/ggml/src/ggml-cuda/fattn-vec.cuh
++++ b/ggml/src/ggml-cuda/fattn-vec.cuh
+@@ -551,7 +551,7 @@ static __global__ void flash_attn_ext_vec(
+ 
+     }
+ 
+-    if (gridDim.y != 1 && tid < ncols && (ncols == 1 || ic0 + tid < int(ne01.z))) {
++    if (dst_meta != nullptr && tid < ncols && (ncols == 1 || ic0 + tid < int(ne01.z))) {
+         dst_meta[((sequence*int(ne01.z) + ic0 + tid)*ne02 + head)*gridDim.y + blockIdx.y] = make_float2(KQ_max[tid], KQ_sum[tid]);
+     }
+ #else
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index e1f9673..7acf326 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -89,7 +89,8 @@ __launch_bounds__(D, 1)
+ static __global__ void flash_attn_combine_results(
+         const float  * VKQ_parts_ptr,
+         const float2 * VKQ_meta_ptr,
+-        float * dst_ptr,
++        float        * dst_ptr,
++        float        * dst_lse_ptr,
+         const int parallel_blocks) {
+     ggml_cuda_pdl_lc();
+     const float  * GGML_CUDA_RESTRICT VKQ_parts = VKQ_parts_ptr;
+@@ -160,15 +161,20 @@ static __global__ void flash_attn_combine_results(
+ #endif // defined(GCN) || defined(CDNA)
+ 
+     dst[tid] = fattn_normalize(VKQ_numerator, VKQ_denominator);
++
++    if (tid == 0 && dst_lse_ptr != nullptr) {
++        const int lse_idx = sequence*ne02*ne01 + head*ne01 + col;
++        dst_lse_ptr[lse_idx] = kqmax + logf(fmaxf(VKQ_denominator, 1e-20f));
++    }
+ }
+ 
+ template <int DV>
+-void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks) {
+-    ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, params, parts, meta, dst, parallel_blocks);
++void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, float * dst_lse, int parallel_blocks) {
++    ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, params, parts, meta, dst, dst_lse, parallel_blocks);
+ }
+ 
+ #define DECL_FATTN_COMBINE(DV) \
+-    template void launch_fattn_combine_results<DV>(const ggml_cuda_kernel_launch_params &, const float *, const float2 *, float *, int)
++    template void launch_fattn_combine_results<DV>(const ggml_cuda_kernel_launch_params &, const float *, const float2 *, float *, float *, int)
+ 
+ DECL_FATTN_COMBINE(40);
+ DECL_FATTN_COMBINE(64);
+@@ -182,6 +188,25 @@ DECL_FATTN_COMBINE(512);
+ 
+ #undef DECL_FATTN_COMBINE
+ 
++static __global__ void flash_attn_meta_to_lse(
++        const float2 * meta_ptr,
++        float        * lse_ptr,
++        const int      ne01,
++        const int      ne02) {
++    const int col      = blockIdx.x;
++    const int head     = blockIdx.y;
++    const int sequence = blockIdx.z;
++
++    const int j_dst_unrolled = (sequence*ne01 + col)*ne02 + head;
++    const int lse_idx        = sequence*ne02*ne01 + head*ne01 + col;
++
++    const float2 m = meta_ptr[j_dst_unrolled];
++    lse_ptr[lse_idx] = m.x + logf(fmaxf(m.y, 1e-20f));
++}
++
++void launch_fattn_meta_to_lse(const ggml_cuda_kernel_launch_params & params, const float2 * meta, float * lse, int ne01, int ne02) {
++    ggml_cuda_kernel_launch(flash_attn_meta_to_lse, params, meta, lse, ne01, ne02);
++}
+ 
+ #if !defined(GGML_USE_MUSA)
+ 
+@@ -943,6 +968,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+     // with kv_rows the kernel iterates over the mask columns
+     const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
+ 
++    // Dual Chunk Attention: LSE export. MMA F16 only writes dst_meta when np==1;
++    // common configs use np>1 and leave meta uninitialized → NaN LSE. Prefer tile/vec.
++    const bool export_lse = KQV->src[5] != nullptr;
++
+     const int gqa_ratio = Q->ne[2] / K->ne[2];
+     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
+ 
+@@ -1132,6 +1161,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+                 return BEST_FATTN_KERNEL_VEC;
+             }
+         }
++        if (export_lse) {
++            return BEST_FATTN_KERNEL_TILE; // MMA LSE meta incomplete when np>1
++        }
+         return BEST_FATTN_KERNEL_MMA_F16;
+     }
+ 
+@@ -1147,6 +1179,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+         if (Q->ne[1] * ncols2 <= 16) {
+             return tile_kernel; // On Volta tensor cores are only faster for sufficiently large matrices.
+         }
++        if (export_lse) {
++            return BEST_FATTN_KERNEL_TILE;
+         }
+         return BEST_FATTN_KERNEL_MMA_F16;
+     }
+@@ -1172,24 +1206,29 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+ 
+     // AMD MFMA needs a certain minimum batch size to outscale the tile kernel for large head sizes.
+     if (amd_mfma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
+-        if ((Q->ne[0] <= 64 && Q->ne[1] * ncols2 > 8)) {
+-            return BEST_FATTN_KERNEL_MMA_F16;
+-        }
+-        if ((Q->ne[0] <= 128 && Q->ne[1] * ncols2 > 16)) {
+-            return BEST_FATTN_KERNEL_MMA_F16;
+-        }
+-        if ((Q->ne[0] <= 256 && Q->ne[1] * ncols2 > 64)) {
+-            return BEST_FATTN_KERNEL_MMA_F16;
+-        }
+-        if (Q->ne[0] > 256 && gqa_opt_applies && Q->ne[1] * ncols2 > 128) {
+-            return BEST_FATTN_KERNEL_MMA_F16;
++        // MMA LSE meta is incomplete on AMD; DCA export stays on the tile kernel.
++        if (!export_lse) {
++            if ((Q->ne[0] <= 64 && Q->ne[1] * ncols2 > 8)) {
++                return BEST_FATTN_KERNEL_MMA_F16;
++            }
++            if ((Q->ne[0] <= 128 && Q->ne[1] * ncols2 > 16)) {
++                return BEST_FATTN_KERNEL_MMA_F16;
++            }
++            if ((Q->ne[0] <= 256 && Q->ne[1] * ncols2 > 64)) {
++                return BEST_FATTN_KERNEL_MMA_F16;
++            }
++            if (Q->ne[0] > 256 && gqa_opt_applies && Q->ne[1] * ncols2 > 128) {
++                return BEST_FATTN_KERNEL_MMA_F16;
++            }
+         }
+     }
+ 
+     // AMD WMMA is faster than the tile kernel if the wide tiles with high arithmetic intensity can be utilized.
+     if ((amd_wmma_available(cc) && gqa_opt_applies && Q->ne[0] <= 256) && Q->ne[0] != 40 && Q->ne[0] != 72 &&
+             Q->ne[1] * ncols2 > (Q->ne[0] <= 128 ? 8 : 16)) {
+-        return BEST_FATTN_KERNEL_MMA_F16;
++        if (!export_lse) {
++            return BEST_FATTN_KERNEL_MMA_F16;
++        }
+     }
+ 
+     // Mask-less attention with many queries (e.g. vision encoders) cannot use the GQA tiles above.
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index ac8e7a5..6a37395 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2572,6 +2572,14 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+             }
+         }
+ 
++        // Dual Chunk Attention: FA with LSE export — disable CUDA graphs (masks/topology vary with chunk index)
++        if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[8] != nullptr) {
++            use_cuda_graph = false;
++#ifndef NDEBUG
++            GGML_LOG_DEBUG("%s: disabling CUDA graphs due to DCA flash-attn LSE export\n", __func__);
++#endif
++        }
++
+         if (!use_cuda_graph) {
+             break;
+         }
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 4dc9986..0b908f9 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -5849,6 +5849,31 @@ void ggml_flash_attn_ext_add_indexed_bias(
+     ggml_flash_attn_ext_set_bias(a, bias, bias_idxs);
+ }
+ 
++void ggml_flash_attn_ext_set_lse(
++        struct ggml_tensor * a,
++        struct ggml_tensor * lse) {
++    if (!lse) {
++        a->src[8] = NULL;
++        return;
++    }
++
++    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
++    GGML_ASSERT(lse->type == GGML_TYPE_F32);
++    GGML_ASSERT(lse->ne[0] == 1);
++    GGML_ASSERT(lse->ne[1] == a->ne[2]);
++    GGML_ASSERT(lse->ne[2] == a->ne[1]);
++    GGML_ASSERT(lse->ne[3] == a->ne[3]);
++
++    a->src[8] = lse;
++}
++
++struct ggml_tensor * ggml_flash_attn_ext_get_lse(
++        const struct ggml_tensor * a) {
++    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
++
++    return a->src[8];
++}
++
+ // ggml_flash_attn_back
+ 
+ struct ggml_tensor * ggml_flash_attn_back(
+diff --git a/gguf-py/gguf/gguf_writer.py b/gguf-py/gguf/gguf_writer.py
+index 6c46a1d..1475a52 100644
+--- a/gguf-py/gguf/gguf_writer.py
++++ b/gguf-py/gguf/gguf_writer.py
+@@ -1335,6 +1335,15 @@ class GGUFWriter:
+     def add_rope_scaling_yarn_beta_slow(self, value: float) -> None:
+         self.add_float32(Keys.Rope.SCALING_YARN_BETA_SLOW.format(arch=self.arch), value)
+ 
++    def add_dca_chunk_size(self, value: int) -> None:
++        self.add_uint32(Keys.Attention.DCA_CHUNK_SIZE.format(arch=self.arch), value)
++
++    def add_dca_local_size(self, value: int) -> None:
++        self.add_uint32(Keys.Attention.DCA_LOCAL_SIZE.format(arch=self.arch), value)
++
++    def add_dca_orig_ctx_len(self, value: int) -> None:
++        self.add_uint32(Keys.Attention.DCA_ORIG_CTX_LEN.format(arch=self.arch), value)
++
+     def add_ssm_conv_kernel(self, value: int) -> None:
+         self.add_uint32(Keys.SSM.CONV_KERNEL.format(arch=self.arch), value)
+ 
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 93ee6c5..4ee25e8 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -382,6 +382,9 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_ATTENTION_RELATIVE_CLIP,                "%s.attention.relative_clip"                },
+     { LLM_KV_ATTENTION_LOG_SCALE_FLOOR,              "%s.attention.log_scale_floor"              },
+     { LLM_KV_ATTENTION_LOG_SCALE_ALPHA,              "%s.attention.log_scale_alpha"              },
++    { LLM_KV_ATTENTION_DCA_CHUNK_SIZE,               "%s.attention.dca.chunk_size"               },
++    { LLM_KV_ATTENTION_DCA_LOCAL_SIZE,               "%s.attention.dca.local_size"               },
++    { LLM_KV_ATTENTION_DCA_ORIG_CTX_LEN,             "%s.attention.dca.original_context_length"  },
+ 
+     { LLM_KV_HYPER_CONNECTION_COUNT,                 "%s.hyper_connection.count"                 },
+     { LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS,   "%s.hyper_connection.sinkhorn_iterations"   },
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 027726b..7d7c5d1 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -386,6 +386,10 @@ enum llm_kv {
+     LLM_KV_ATTENTION_RELATIVE_CLIP,
+     LLM_KV_ATTENTION_LOG_SCALE_FLOOR,
+     LLM_KV_ATTENTION_LOG_SCALE_ALPHA,
++    // Dual Chunk Attention (Qwen long-ctx / 1M). See docs/design/serving/dca-dual-chunk-attention.md
++    LLM_KV_ATTENTION_DCA_CHUNK_SIZE,
++    LLM_KV_ATTENTION_DCA_LOCAL_SIZE,
++    LLM_KV_ATTENTION_DCA_ORIG_CTX_LEN,
+ 
+     LLM_KV_HYPER_CONNECTION_COUNT,
+     LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 5e09e2c..d44475b 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -325,7 +325,13 @@ llama_context::llama_context(
+         cparams.rope_freq_scale = 1.0f; // never scale if scaling type is none
+     }
+ 
++    // Dual Chunk Attention: DualChunk RoPE replaces YaRN — force ext_factor off.
++    if (hparams.dca_enabled()) {
++        cparams.rope_freq_scale = 1.0f;
++        cparams.yarn_ext_factor = 0.0f;
+         cparams.rope_scaling_type = LLAMA_ROPE_SCALING_TYPE_NONE;
++    }
++
+     if (cparams.yarn_ext_factor < 0.0f) { // negative indicates 'not set'
+         cparams.yarn_ext_factor = cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_YARN ? 1.0f : 0.0f;
+     }
+@@ -3490,6 +3496,8 @@ uint32_t llama_context::graph_max_nodes() const {
+         res += 16u*model.hparams.n_layer_all;
+     }
+ 
++    // Dual Chunk Attention: 3× FA + LSE merge / barriers per layer.
++    if (model.hparams.dca_enabled()) {
+     }
+ 
+     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
+diff --git a/src/llama-dca.h b/src/llama-dca.h
+new file mode 100644
+index 0000000..9977c96
+--- /dev/null
++++ b/src/llama-dca.h
+@@ -0,0 +1,84 @@
++#pragma once
++
++// Dual Chunk Attention helpers (Qwen long-ctx / 1M). Dense path only.
++// RoPE remaps match SGLang DualChunkRotaryEmbedding (rope_variant.py).
++
++#include "llama-hparams.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++namespace llama_dca {
++
++inline uint32_t chunk_len(const llama_hparams & hp) {
++    return hp.dca_chunk_len();
++}
++
++// P_k = pos % chunk_len
++inline llama_pos pos_k(llama_pos pos, uint32_t c_len) {
++    return c_len ? (pos % (llama_pos) c_len) : pos;
++}
++
++// P_q_intra = pos % chunk_len
++inline llama_pos pos_q_intra(llama_pos pos, uint32_t c_len) {
++    return pos_k(pos, c_len);
++}
++
++// P_q_succ = min((pos % chunk_len) + chunk_len, chunk_size)
++inline llama_pos pos_q_succ(llama_pos pos, uint32_t c_len, uint32_t chunk_size) {
++    if (!c_len) {
++        return pos;
++    }
++    const llama_pos local = pos % (llama_pos) c_len;
++    return std::min(local + (llama_pos) c_len, (llama_pos) chunk_size);
++}
++
++// P_q_inter = chunk_size (constant; dense path)
++inline llama_pos pos_q_inter(uint32_t chunk_size) {
++    return (llama_pos) chunk_size;
++}
++
++// s(L) = max(1, 0.1 * log(L / L0) + 1); L0 from dca_orig_ctx
++inline float length_scale(uint32_t seq_len, uint32_t l0) {
++    if (l0 == 0 || seq_len == 0) {
++        return 1.0f;
++    }
++    return std::max(1.0f, 0.1f * std::log(float(seq_len) / float(l0)) + 1.0f);
++}
++
++// Decode / per-query chunk index n = (S-1) // chunk_len with S = pos+1 → n = pos // chunk_len
++inline uint32_t chunk_index(llama_pos pos, uint32_t c_len) {
++    return c_len ? uint32_t(pos) / c_len : 0;
++}
++
++enum class mask_kind {
++    INTRA, // same chunk as query; causal (key_pos <= query_pos)
++    SUCC,  // previous chunk only (n>=1); non-causal within that chunk
++    INTER, // older chunks [0, (n-1)*c) (n>=2); non-causal
++};
++
++// Return true if key at key_pos should attend for query at query_pos under DCA stage.
++inline bool allow_key(
++        mask_kind kind,
++        llama_pos query_pos,
++        llama_pos key_pos,
++        uint32_t  c_len) {
++    if (!c_len) {
++        return key_pos <= query_pos;
++    }
++    const uint32_t n = chunk_index(query_pos, c_len);
++    const uint32_t kc = uint32_t(key_pos) / c_len;
++
++    switch (kind) {
++        case mask_kind::INTRA:
++            return kc == n && key_pos <= query_pos;
++        case mask_kind::SUCC:
++            return n >= 1 && kc == (n - 1);
++        case mask_kind::INTER:
++            return n >= 2 && uint32_t(key_pos) < (n - 1) * c_len;
++    }
++    return false;
++}
++
++} // namespace llama_dca
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 6bb1633..f4e3039 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -4,6 +4,7 @@
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
+ #include "llama-batch.h"
++#include "llama-dca.h"
+ #include "llama-cparams.h"
+ #include "llama-dca.h"
+ #include "llama-sampler.h"
+@@ -779,6 +780,66 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
+     return res;
+ }
+ 
++void llm_graph_input_attn_kv_dca::set_input(const llama_ubatch * ubatch) {
++    mctx->set_input_k_idxs(self_k_idxs, ubatch);
++    mctx->set_input_v_idxs(self_v_idxs, ubatch);
++
++    if (self_kq_mask_intra && self_kq_mask_intra->buffer) {
++        mctx->set_input_kq_mask_dca(self_kq_mask_intra, ubatch, 0);
++    }
++    if (self_kq_mask_succ && self_kq_mask_succ->buffer) {
++        mctx->set_input_kq_mask_dca(self_kq_mask_succ, ubatch, 1);
++    }
++    if (self_kq_mask_inter && self_kq_mask_inter->buffer) {
++        mctx->set_input_kq_mask_dca(self_kq_mask_inter, ubatch, 2);
++    }
++
++    const uint32_t c_len = hparams.dca_chunk_len();
++    const uint32_t c_sz  = hparams.dca_chunk_size;
++    const int64_t n_tok  = ubatch->n_tokens;
++
++    if (pos_k && ubatch->pos) {
++        std::vector<llama_pos> pk(n_tok), pqi(n_tok), pqs(n_tok), pqo(n_tok);
++        std::vector<float> scale(n_tok), gs(n_tok), gi(n_tok);
++        for (int64_t i = 0; i < n_tok; ++i) {
++            const llama_pos p = ubatch->pos[i];
++            const uint32_t n  = llama_dca::chunk_index(p, c_len);
++            // Sequence length for s(L): after this token is written, S = p+1
++            const uint32_t L = uint32_t(p) + 1;
++            pk[i]  = llama_dca::pos_k(p, c_len);
++            pqi[i] = llama_dca::pos_q_intra(p, c_len);
++            pqs[i] = llama_dca::pos_q_succ(p, c_len, c_sz);
++            pqo[i] = llama_dca::pos_q_inter(c_sz);
++            scale[i] = llama_dca::length_scale(L, hparams.dca_orig_ctx);
++            gs[i] = n >= 1 ? 1.0f : 0.0f;
++            gi[i] = n >= 2 ? 1.0f : 0.0f;
++        }
++        ggml_backend_tensor_set(pos_k,       pk.data(),    0, n_tok * sizeof(llama_pos));
++        ggml_backend_tensor_set(pos_q_intra, pqi.data(),   0, n_tok * sizeof(llama_pos));
++        ggml_backend_tensor_set(pos_q_succ,  pqs.data(),   0, n_tok * sizeof(llama_pos));
++        ggml_backend_tensor_set(pos_q_inter, pqo.data(),   0, n_tok * sizeof(llama_pos));
++        if (length_scale && length_scale->buffer) {
++            ggml_backend_tensor_set(length_scale, scale.data(), 0, n_tok * sizeof(float));
++        }
++        if (gate_succ && gate_succ->buffer) {
++            ggml_backend_tensor_set(gate_succ, gs.data(), 0, n_tok * sizeof(float));
++        }
++        if (gate_inter && gate_inter->buffer) {
++            ggml_backend_tensor_set(gate_inter, gi.data(), 0, n_tok * sizeof(float));
++        }
++    }
++}
++
++bool llm_graph_input_attn_kv_dca::can_reuse(const llm_graph_params & params) {
++    const auto * mctx = static_cast<const llama_kv_cache_context *>(params.mctx);
++    this->mctx = mctx;
++
++    bool res = true;
++    res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
++    res &= can_reuse_kq_mask(self_kq_mask_intra, mctx, params.ubatch, params.cparams);
++    res &= can_reuse_kq_mask(self_kq_mask_succ,  mctx, params.ubatch, params.cparams);
++    res &= can_reuse_kq_mask(self_kq_mask_inter, mctx, params.ubatch, params.cparams);
++    res &= pos_k && pos_k->ne[0] == params.ubatch.n_tokens;
+     return res;
+ }
+ 
+@@ -3717,6 +3778,188 @@ static void build_attn_scale_kv_inputs(
+     }
+ }
+ 
++llm_graph_input_attn_kv_dca * llm_graph_context::build_attn_inp_kv_dca() const {
++    const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
++    GGML_ASSERT(hparams.dca_enabled());
++
++    auto inp = std::make_unique<llm_graph_input_attn_kv_dca>(hparams, cparams, mctx_cur);
++
++    GGML_ASSERT(hparams.swa_type == LLAMA_SWA_TYPE_NONE);
++
++    inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
++    inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
++
++    inp->self_kq_mask_intra = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams);
++    inp->self_kq_mask_succ  = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams);
++    inp->self_kq_mask_inter = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams);
++    ggml_set_name(inp->self_kq_mask_intra, "attn_dca_mask_intra");
++    ggml_set_name(inp->self_kq_mask_succ,  "attn_dca_mask_succ");
++    ggml_set_name(inp->self_kq_mask_inter, "attn_dca_mask_inter");
++
++    inp->pos_k       = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
++    inp->pos_q_intra = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
++    inp->pos_q_succ  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
++    inp->pos_q_inter = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
++    ggml_set_input(inp->pos_k);
++    ggml_set_input(inp->pos_q_intra);
++    ggml_set_input(inp->pos_q_succ);
++    ggml_set_input(inp->pos_q_inter);
++
++    // [1,1,n_tokens] for broadcast onto [head_dim, n_head, n_tokens]
++    inp->length_scale = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, 1, n_tokens);
++    inp->gate_succ    = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, 1, n_tokens);
++    inp->gate_inter   = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, 1, n_tokens);
++    ggml_set_input(inp->length_scale);
++    ggml_set_input(inp->gate_succ);
++    ggml_set_input(inp->gate_inter);
++
++    return (llm_graph_input_attn_kv_dca *) res->add_input(std::move(inp));
++}
++
++static ggml_tensor * dca_lse_merge(
++        ggml_context * ctx0,
++        ggml_tensor * o0, ggml_tensor * l0,
++        ggml_tensor * o1, ggml_tensor * l1,
++        ggml_tensor * o2, ggml_tensor * l2) {
++    // Softmax over the 3 stage LSEs (as 2D [3,N]), then weighted sum of O.
++    const int64_t H = l0->ne[1];
++    const int64_t T = l0->ne[2];
++    const int64_t S = l0->ne[3];
++    const int64_t N = H * T * S;
++
++    ggml_tensor * l_cat = ggml_concat(ctx0, l0, l1, 0);
++    l_cat = ggml_concat(ctx0, l_cat, l2, 0);
++    l_cat = ggml_reshape_2d(ctx0, ggml_cont(ctx0, l_cat), 3, N);
++    ggml_tensor * w = ggml_soft_max(ctx0, l_cat);
++    w = ggml_cont(ctx0, ggml_reshape_4d(ctx0, w, 3, H, T, S));
++
++    ggml_tensor * w0 = ggml_cont(ctx0, ggml_view_4d(ctx0, w, 1, H, T, S, w->nb[1], w->nb[2], w->nb[3], 0));
++    ggml_tensor * w1 = ggml_cont(ctx0, ggml_view_4d(ctx0, w, 1, H, T, S, w->nb[1], w->nb[2], w->nb[3], w->nb[0]));
++    ggml_tensor * w2 = ggml_cont(ctx0, ggml_view_4d(ctx0, w, 1, H, T, S, w->nb[1], w->nb[2], w->nb[3], 2 * w->nb[0]));
++
++    return ggml_add(ctx0,
++            ggml_add(ctx0, ggml_mul(ctx0, o0, w0), ggml_mul(ctx0, o1, w1)),
++            ggml_mul(ctx0, o2, w2));
++}
++
++ggml_tensor * llm_graph_context::build_attn_dca(
++        llm_graph_input_attn_kv_dca * inp,
++        ggml_tensor * wo,
++        ggml_tensor * wo_b,
++        ggml_tensor * q_intra,
++        ggml_tensor * q_succ,
++        ggml_tensor * q_inter,
++        ggml_tensor * k_cur,
++        ggml_tensor * v_cur,
++        ggml_tensor * kq_b,
++        ggml_tensor * sinks,
++            float     kq_scale,
++            int       il) const {
++    GGML_ASSERT(kq_b == nullptr && "DCA does not support KQ bias");
++    GGML_ASSERT(cparams.flash_attn && "DCA requires flash attention");
++
++    // Scale Q and K by s(L) (match SGLang dense)
++    q_intra = ggml_mul(ctx0, q_intra, inp->length_scale);
++    q_succ  = ggml_mul(ctx0, q_succ,  inp->length_scale);
++    q_inter = ggml_mul(ctx0, q_inter, inp->length_scale);
++    k_cur   = ggml_mul(ctx0, k_cur,   inp->length_scale);
++
++    ggml_build_forward_expand(gf, q_intra);
++    ggml_build_forward_expand(gf, q_succ);
++    ggml_build_forward_expand(gf, q_inter);
++    ggml_build_forward_expand(gf, v_cur);
++    ggml_build_forward_expand(gf, k_cur);
++
++    const auto * mctx_cur = inp->mctx;
++    {
++        const auto & k_idxs = inp->get_k_idxs();
++        const auto & v_idxs = inp->get_v_idxs();
++        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
++        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
++    }
++
++    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
++    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
++
++    auto prep_qkv = [&](ggml_tensor * q) {
++        const auto n_stream = k->ne[3];
++        q = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], q->ne[2]/n_stream, n_stream, q->nb[1], q->nb[2], q->nb[3]/n_stream, 0);
++        q = ggml_permute(ctx0, q, 0, 2, 1, 3);
++        return q;
++    };
++
++    ggml_tensor * k_fa = ggml_permute(ctx0, k, 0, 2, 1, 3);
++    ggml_tensor * v_fa = ggml_permute(ctx0, v, 0, 2, 1, 3);
++    if (v->nb[1] > v->nb[2]) {
++        v_fa = ggml_transpose(ctx0, v_fa);
++    }
++    if (k_fa->type == GGML_TYPE_F32) {
++        k_fa = ggml_cast(ctx0, k_fa, GGML_TYPE_F16);
++    }
++    if (v_fa->type == GGML_TYPE_F32) {
++        v_fa = ggml_cast(ctx0, v_fa, GGML_TYPE_F16);
++    }
++
++    const float softcap = hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f;
++
++    ggml_tensor * lse_intra = nullptr;
++    ggml_tensor * lse_succ  = nullptr;
++    ggml_tensor * lse_inter = nullptr;
++
++    // Run FA without early reshape — keep 4d for merge
++    auto run_fa = [&](ggml_tensor * q_cur, ggml_tensor * mask, ggml_tensor ** lse) {
++        ggml_tensor * q = prep_qkv(q_cur);
++        ggml_tensor * cur = ggml_flash_attn_ext(ctx0, q, k_fa, v_fa, mask, kq_scale, hparams.f_max_alibi_bias, softcap);
++        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, cur, il});
++        ggml_flash_attn_ext_add_sinks(cur, sinks);
++        ggml_prec_set_acc(cur, GGML_PREC_F32);
++        int64_t lse_ne[4] = { 1, cur->ne[2], cur->ne[1], cur->ne[3] }; // [1, n_tokens, n_head, n_stream]
++        // Materialize a GPU buffer (repeat of 0 from Q) — bare leaves may not get device memory.
++        ggml_tensor * lse_shape = ggml_new_tensor(ctx0, GGML_TYPE_F32, 4, lse_ne);
++        ggml_tensor * z = ggml_reshape_4d(ctx0, ggml_scale(ctx0, ggml_view_1d(ctx0, q, 1, 0), 0.0f), 1, 1, 1, 1);
++        ggml_tensor * lse_buf = ggml_repeat(ctx0, z, lse_shape);
++        ggml_build_forward_expand(gf, lse_buf);
++        ggml_flash_attn_ext_set_lse(cur, lse_buf);
++        ggml_build_forward_expand(gf, cur);
++        // FA writes LSE as a side-effect; tie consumers to `cur` so they wait for FA.
++        ggml_tensor * lse_one = ggml_reshape_4d(ctx0, ggml_scale_bias(ctx0, ggml_view_1d(ctx0, cur, 1, 0), 0.0f, 1.0f), 1, 1, 1, 1);
++        *lse = ggml_mul(ctx0, lse_buf, ggml_repeat(ctx0, lse_one, lse_buf));
++        *lse = ggml_cont(ctx0, ggml_permute(ctx0, *lse, 0, 2, 1, 3)); // [1, H, T, S]
++        return cur; // [D, H, T, S]
++    };
++
++    ggml_tensor * o_intra = run_fa(q_intra, inp->get_kq_mask_intra(), &lse_intra);
++    ggml_tensor * o_succ  = run_fa(q_succ,  inp->get_kq_mask_succ(),  &lse_succ);
++    ggml_tensor * o_inter = run_fa(q_inter, inp->get_kq_mask_inter(), &lse_inter);
++
++    // Gate empty succ/inter stages
++    {
++        ggml_tensor * gs = ggml_reshape_4d(ctx0, inp->gate_succ,  1, 1, n_tokens, 1);
++        ggml_tensor * gi = ggml_reshape_4d(ctx0, inp->gate_inter, 1, 1, n_tokens, 1);
++        o_succ  = ggml_mul(ctx0, o_succ,  gs);
++        o_inter = ggml_mul(ctx0, o_inter, gi);
++        // lse = gate*lse + (1-gate)*(-1e9)
++        auto gate_lse = [&](ggml_tensor * lse, ggml_tensor * g) {
++            ggml_tensor * neg = ggml_scale_bias(ctx0, g, 0.0f, -1e9f);
++            ggml_tensor * one_minus = ggml_add(ctx0, ggml_scale(ctx0, g, -1.0f), ggml_scale_bias(ctx0, g, 0.0f, 1.0f));
++            return ggml_add(ctx0, ggml_mul(ctx0, lse, g), ggml_mul(ctx0, neg, one_minus));
++        };
++        lse_succ  = gate_lse(lse_succ,  gs);
++        lse_inter = gate_lse(lse_inter, gi);
++    }
++
++    ggml_tensor * cur = dca_lse_merge(ctx0, o_intra, lse_intra, o_succ, lse_succ, o_inter, lse_inter);
++    cur = ggml_cont(ctx0, cur);
++    cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
++    cb(cur, "kqv_out_dca", il);
++
++    if (wo) {
++        cur = build_lora_mm(wo, cur);
++    }
++    if (wo_b) {
++        cur = ggml_add(ctx0, cur, wo_b);
++    }
++    return cur;
+ }
+ 
+ ggml_tensor * llm_graph_context::build_attn(
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index ae0b65d..386af37 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -457,6 +457,53 @@ public:
+     const llama_kv_cache_context * mctx;
+ };
+ 
++// Dual Chunk Attention inputs: DualChunk RoPE positions, s(L), and 3 stage masks.
++class llm_graph_input_attn_kv_dca : public llm_graph_input_i {
++public:
++    llm_graph_input_attn_kv_dca(
++            const llama_hparams & hparams,
++            const llama_cparams & cparams,
++            const llama_kv_cache_context * mctx) :
++        hparams(hparams),
++        cparams(cparams),
++        mctx(mctx) {
++    }
++    ~llm_graph_input_attn_kv_dca() = default;
++
++    void set_input(const llama_ubatch * ubatch) override;
++
++    bool can_reuse(const llm_graph_params & params) override;
++
++    ggml_tensor * get_k_idxs() const { return self_k_idxs; }
++    ggml_tensor * get_v_idxs() const { return self_v_idxs; }
++
++    ggml_tensor * get_kq_mask_intra() const { return self_kq_mask_intra; }
++    ggml_tensor * get_kq_mask_succ()  const { return self_kq_mask_succ; }
++    ggml_tensor * get_kq_mask_inter() const { return self_kq_mask_inter; }
++
++    ggml_tensor * self_k_idxs = nullptr;
++    ggml_tensor * self_v_idxs = nullptr;
++
++    ggml_tensor * pos_k       = nullptr; // I32 DualChunk K positions
++    ggml_tensor * pos_q_intra = nullptr;
++    ggml_tensor * pos_q_succ  = nullptr;
++    ggml_tensor * pos_q_inter = nullptr;
++
++    ggml_tensor * length_scale = nullptr; // F32 [1,1,n_tokens] s(L)
++
++    // Per-token stage gates (1 = active). Used to zero empty succ/inter rows.
++    ggml_tensor * gate_succ  = nullptr; // F32 [1,1,n_tokens]
++    ggml_tensor * gate_inter = nullptr;
++
++    ggml_tensor * self_kq_mask_intra = nullptr;
++    ggml_tensor * self_kq_mask_succ  = nullptr;
++    ggml_tensor * self_kq_mask_inter = nullptr;
++
++    const llama_hparams hparams;
++    const llama_cparams cparams;
++    const llama_kv_cache_context * mctx;
++};
++
+ // V-less input for the KV cache
+ // ref: https://github.com/ggml-org/llama.cpp/pull/19067
+ class llm_graph_input_attn_k : public llm_graph_input_i {
+@@ -1413,6 +1460,8 @@ struct llm_graph_context {
+ 
+     llm_graph_input_attn_kv * build_attn_inp_kv() const;
+ 
++    llm_graph_input_attn_kv_dca * build_attn_inp_kv_dca() const;
++
+     ggml_tensor * build_attn(
+             llm_graph_input_attn_kv * inp,
+             ggml_tensor * wo,
+@@ -1428,6 +1477,21 @@ struct llm_graph_context {
+             ggml_tensor * mask  = nullptr,
+             ggml_tensor * top_k = nullptr) const;
+ 
++    // Dual Chunk Attention: 3× FA (intra/succ/inter) + LSE merge. Qs already DualChunk-RoPE'd.
++    ggml_tensor * build_attn_dca(
++            llm_graph_input_attn_kv_dca * inp,
++            ggml_tensor * wo,
++            ggml_tensor * wo_b,
++            ggml_tensor * q_intra,
++            ggml_tensor * q_succ,
++            ggml_tensor * q_inter,
++            ggml_tensor * k_cur,
++            ggml_tensor * v_cur,
++            ggml_tensor * kq_b,
++            ggml_tensor * sinks,
++                  float   kq_scale,
++                    int   il) const;
++
+     llm_graph_input_attn_k  * build_attn_inp_k() const;
+ 
+     ggml_tensor * build_attn(
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+index bc04298..80d33b7 100644
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -178,6 +178,19 @@ struct llama_hparams {
+     uint32_t n_ctx_orig_yarn;
+     float    rope_yarn_log_mul = 0.0f;
+ 
++    // Dual Chunk Attention (0 = disabled). chunk_len = dca_chunk_size - dca_local_size.
++    uint32_t dca_chunk_size = 0;
++    uint32_t dca_local_size = 0;
++    uint32_t dca_orig_ctx   = 0; // original_max_position_embeddings for s(L)
++
++    bool dca_enabled() const {
++        return dca_chunk_size > dca_local_size && dca_local_size > 0;
++    }
++
++    uint32_t dca_chunk_len() const {
++        return dca_enabled() ? (dca_chunk_size - dca_local_size) : 0;
++    }
++
+     float    yarn_ext_factor  = -1.0f;
+     float    yarn_attn_factor =  1.0f;
+     float    yarn_beta_fast   = 32.0f;
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 2990aec..3b35493 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1,5 +1,6 @@
+ #include "llama-kv-cache.h"
+ 
++#include "llama-dca.h"
+ #include "llama-mark-grid.h"
+ #include "llama-impl.h"
+ #include "llama-io.h"
+@@ -17,6 +18,7 @@
+ #include <limits>
+ #include <map>
+ #include <stdexcept>
++#include <type_traits>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
+@@ -3056,6 +3058,72 @@ void llama_kv_cache::set_input_kq_mask_multidecode(ggml_tensor * dst, const llam
+     }
+ }
+ 
++void llama_kv_cache::set_input_kq_mask_dca(ggml_tensor * dst, const llama_ubatch * ubatch, int dca_stage) const {
++    const uint32_t n_tokens = ubatch->n_tokens;
++
++    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
++    GGML_ASSERT(hparams.dca_enabled());
++    GGML_ASSERT(dca_stage >= 0 && dca_stage <= 2);
++
++    const int64_t n_kv     = dst->ne[0];
++    const int64_t n_stream = dst->ne[3];
++    GGML_ASSERT(n_tokens % n_stream == 0);
++    const int64_t n_tps = n_tokens / n_stream;
++
++    const uint32_t c_len = hparams.dca_chunk_len();
++    const llama_dca::mask_kind kind =
++        dca_stage == 0 ? llama_dca::mask_kind::INTRA :
++        dca_stage == 1 ? llama_dca::mask_kind::SUCC  :
++                         llama_dca::mask_kind::INTER;
++
++    auto fill = [&](auto * data) {
++        using T = std::remove_reference_t<decltype(*data)>;
++        const T mask_keep = llama_cast<T>(0.0f);
++        const T mask_drop = llama_cast<T>(-INFINITY);
++
++        for (uint32_t s = 0; s < n_stream; ++s) {
++            for (uint32_t ii = 0; ii < n_tps; ++ii) {
++                const uint32_t i = s * n_tps + ii;
++                const llama_seq_id seq_id = ubatch->seq_id[i][0];
++                const auto & cells = (*v_cells).at(seq_to_stream[seq_id]);
++                const llama_pos p1 = ubatch->pos[i];
++                const uint64_t idst = n_kv * i;
++
++                bool any_keep = false;
++                int32_t fallback_j = -1;
++
++                for (uint32_t j = 0; j < n_kv; ++j) {
++                    if (cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
++                        data[idst + j] = mask_drop;
++                        continue;
++                    }
++                    const llama_pos p0 = cells.pos_get(j);
++                    if (fallback_j < 0) {
++                        fallback_j = (int32_t) j;
++                    }
++                    if (llama_dca::allow_key(kind, p1, p0, c_len)) {
++                        data[idst + j] = mask_keep;
++                        any_keep = true;
++                    } else {
++                        data[idst + j] = mask_drop;
++                    }
++                }
++
++                // Empty stage: keep one key so FA stays finite; caller gates O/LSE to 0/-inf.
++                if (!any_keep && fallback_j >= 0) {
++                    data[idst + fallback_j] = mask_keep;
++                }
++            }
++        }
++    };
++
++    if (dst->type == GGML_TYPE_F16) {
++        fill((ggml_fp16_t *) dst->data);
++    } else {
++        fill((float *) dst->data);
++    }
++}
++
+ void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+     const int64_t n_tokens = ubatch->n_tokens;
+ 
+@@ -4351,6 +4419,8 @@ void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask
+     kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
+ }
+ 
++void llama_kv_cache_context::set_input_kq_mask_dca(ggml_tensor * dst, const llama_ubatch * ubatch, int dca_stage) const {
++    kv->set_input_kq_mask_dca(dst, ubatch, dca_stage);
+ }
+ 
+ void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 4fedada..4d87aca 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -551,6 +551,8 @@ public:
+ 
+     void set_input_k_shift   (ggml_tensor * dst) const;
+     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
++    // Dual Chunk Attention stage masks (intra / succ / inter). See llama-dca.h.
++    void set_input_kq_mask_dca(ggml_tensor * dst, const llama_ubatch * ubatch, int dca_stage) const;
+     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+             const llama_ubatch * ubatch, uint32_t kpool) const;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 94255b5..5613a0b 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1776,6 +1776,31 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_FAST,   hparams.yarn_beta_fast,     false);
+     ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_SLOW,   hparams.yarn_beta_slow,     false);
+ 
++    // Dual Chunk Attention (optional; Qwen 1M / long-ctx)
++    ml.get_key(LLM_KV_ATTENTION_DCA_CHUNK_SIZE,   hparams.dca_chunk_size, false);
++    ml.get_key(LLM_KV_ATTENTION_DCA_LOCAL_SIZE,   hparams.dca_local_size, false);
++    ml.get_key(LLM_KV_ATTENTION_DCA_ORIG_CTX_LEN, hparams.dca_orig_ctx,   false);
++    if (hparams.dca_enabled()) {
++        // DualChunk RoPE replaces YaRN frequency scaling (match vLLM/SGLang).
++        hparams.rope_scaling_type_train = LLAMA_ROPE_SCALING_TYPE_NONE;
++        hparams.rope_freq_scale_train   = 1.0f;
++        hparams.yarn_ext_factor         = 0.0f;
++        LLAMA_LOG_INFO(
++            "%s: Dual Chunk Attention enabled (chunk_size=%u local_size=%u chunk_len=%u orig_ctx=%u)\n",
++            __func__,
++            hparams.dca_chunk_size,
++            hparams.dca_local_size,
++            hparams.dca_chunk_len(),
++            hparams.dca_orig_ctx);
++    } else if (hparams.dca_chunk_size != 0 || hparams.dca_local_size != 0) {
++        LLAMA_LOG_WARN(
++            "%s: ignoring invalid DCA metadata (chunk_size=%u local_size=%u)\n",
++            __func__, hparams.dca_chunk_size, hparams.dca_local_size);
++        hparams.dca_chunk_size = 0;
++        hparams.dca_local_size = 0;
++        hparams.dca_orig_ctx   = 0;
++    }
++
+     // non-transformer models do not have attention heads
+     if (hparams.n_head() > 0) {
+         // gpt-neox n_rot = rotary_pct * (n_embd / n_head)
+diff --git a/src/models/models.h b/src/models/models.h
+index 13e031f..d5e4149 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3759,6 +3759,10 @@ struct llama_model_kimi_linear : public llama_model_base {
+                             int   il);
+     };
+ 
++    struct graph_mtp : public llm_graph_context {
++        graph_mtp(const llama_model & model, const llm_graph_params & params);
++    };
++
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
+ 
+diff --git a/src/models/moshi.cpp b/src/models/moshi.cpp
+index 9a729b7..504f20c 100644
+--- a/src/models/moshi.cpp
++++ b/src/models/moshi.cpp
+@@ -1,4 +1,5 @@
+ #include "models.h"
++#include "llama-kv-cache.h"
+ 
+ // backbone of the Moshi family (e.g. Hibiki): one position per audio frame, the input rows (text + audio codes)
+ // are built by mtmd, the head predicts the next text token. Every layer attends to the same sliding window, see create_memory().
+diff --git a/src/models/qwen2.cpp b/src/models/qwen2.cpp
+index 7846a59..31a1306 100644
+--- a/src/models/qwen2.cpp
++++ b/src/models/qwen2.cpp
+@@ -56,15 +56,23 @@ llama_model_qwen2::graph::graph(const llm_graph_params & params) : llm_graph_con
+     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
+     GGML_ASSERT(n_embd_head == n_rot);
+ 
++    const bool use_dca = hparams.dca_enabled();
++
+     ggml_tensor * cur;
+     ggml_tensor * inpL;
+ 
+     inpL = build_inp_embd(model.tok_embd);
+ 
+-    // inp_pos - contains the positions
+-    ggml_tensor * inp_pos = build_inp_pos();
++    // inp_pos - contains the positions (stock path)
++    ggml_tensor * inp_pos = use_dca ? nullptr : build_inp_pos();
+ 
+-    auto * inp_attn = build_attn_inp_kv();
++    llm_graph_input_attn_kv     * inp_attn     = nullptr;
++    llm_graph_input_attn_kv_dca * inp_attn_dca = nullptr;
++    if (use_dca) {
++        inp_attn_dca = build_attn_inp_kv_dca();
++    } else {
++        inp_attn = build_attn_inp_kv();
++    }
+ 
+     ggml_tensor * inp_out_ids = build_inp_out_ids();
+ 
+@@ -79,20 +87,53 @@ llama_model_qwen2::graph::graph(const llm_graph_params & params) : llm_graph_con
+ 
+         // self-attention
+         {
+-            // compute Q and K and RoPE them
+             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
+                     n_embd_head, n_head, n_head_kv, il);
+ 
+-            Qcur = build_rope(Qcur, inp_pos, il);
+-            Kcur = build_rope(Kcur, inp_pos, il);
+-
+-            cb(Qcur, "Qcur", il);
+-            cb(Kcur, "Kcur", il);
+-            cb(Vcur, "Vcur", il);
+-
+-            cur = build_attn(inp_attn,
+-                    model.layers[il].wo, model.layers[il].wo_b,
+-                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
++            if (use_dca) {
++                // DualChunk RoPE: three Q streams + remapped K (SGLang DualChunkRotaryEmbedding)
++                ggml_tensor * Q_intra = ggml_rope_ext(
++                        ctx0, Qcur, inp_attn_dca->pos_q_intra, nullptr,
++                        n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
++                        ext_factor, attn_factor, beta_fast, beta_slow);
++
++                ggml_tensor * Q_succ = ggml_rope_ext(
++                        ctx0, Qcur, inp_attn_dca->pos_q_succ, nullptr,
++                        n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
++                        ext_factor, attn_factor, beta_fast, beta_slow);
++
++                ggml_tensor * Q_inter = ggml_rope_ext(
++                        ctx0, Qcur, inp_attn_dca->pos_q_inter, nullptr,
++                        n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
++                        ext_factor, attn_factor, beta_fast, beta_slow);
++
++                Kcur = ggml_rope_ext(
++                        ctx0, Kcur, inp_attn_dca->pos_k, nullptr,
++                        n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
++                        ext_factor, attn_factor, beta_fast, beta_slow);
++
++                cb(Q_intra, "Q_intra", il);
++                cb(Q_succ,  "Q_succ",  il);
++                cb(Q_inter, "Q_inter", il);
++                cb(Kcur,    "Kcur",    il);
++                cb(Vcur,    "Vcur",    il);
++
++                cur = build_attn_dca(inp_attn_dca,
++                        model.layers[il].wo, model.layers[il].wo_b,
++                        Q_intra, Q_succ, Q_inter, Kcur, Vcur, nullptr, nullptr,
++                        1.0f/sqrtf(float(n_embd_head)), il);
++            } else {
++                Qcur = build_rope(Qcur, inp_pos, il);
++                Kcur = build_rope(Kcur, inp_pos, il);
++
++                cb(Qcur, "Qcur", il);
++                cb(Kcur, "Kcur", il);
++                cb(Vcur, "Vcur", il);
++
++                cur = build_attn(inp_attn,
++                        model.layers[il].wo, model.layers[il].wo_b,
++                        Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
++            }
+         }
+         if (il == n_layer - 1 && inp_out_ids) {
+             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);

@@ -1,0 +1,1652 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zerollama <dev@zerollama.local>
+Date: Fri, 1 Jan 2027 20:40:01 +1000
+Subject: [PATCH] server: Kinetic saved-logits prompt resume and session suffix
+ draft
+
+Topic-squashed from b13665 quilt commits: 0148, 0150, 0158, 0164
+---
+ common/arg.cpp                      |   3 +-
+ common/common.h                     |   1 +
+ common/llama-session-index.h        | 282 +++++++++++++++++++++++++
+ common/sampling.cpp                 |  67 ++++++
+ common/sampling.h                   |   4 +
+ common/speculative.cpp              | 157 +++++++++++++-
+ tools/server/server-context.cpp     | 317 +++++++++++++++++++++++++++-
+ tools/server/server-context.h       |   1 +
+ tools/server/server-prefill.h       | 129 +++++++++++
+ tools/server/server-prompt-logits.h |  89 ++++++++
+ tools/server/server-queue.cpp       |   3 +
+ tools/server/server-queue.h         |   3 +
+ tools/server/server-slot-sched.cpp  |   6 +
+ tools/server/server-slot-sched.h    |  16 ++
+ tools/server/server-task.h          |   1 +
+ tools/server/server-warm-disk.h     |  40 ++++
+ tools/server/server.cpp             |   3 +
+ 17 files changed, 1117 insertions(+), 5 deletions(-)
+ create mode 100644 common/llama-session-index.h
+ create mode 100644 tools/server/server-prefill.h
+ create mode 100644 tools/server/server-prompt-logits.h
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 51e37bf..f2fda5d 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4565,8 +4565,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_IMATRIX}).set_env("LLAMA_ARG_SPEC_DRAFT_MODEL"));
+     add_opt(common_arg(
+         {"--spec-type"}, common_speculative_all_types_str(),
+-        string_format("comma-separated list of types of speculative decoding to use (default: %s)\n",
+-            common_speculative_type_name_str(params.speculative.types).c_str()),
++        "comma-separated list of speculative decoding types. With none set, a session lookup drafts from earlier text in this server. --spec-type none or LLAMA_RAD1=0 turns that lookup off\n",
+         [](common_params & params, const std::string & value) {
+             const auto types_str = string_split<std::string>(value, ',');
+             auto types = common_speculative_types_from_names(types_str);
+diff --git a/common/common.h b/common/common.h
+index a64c2bf..e968b8e 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -192,6 +192,7 @@ enum common_speculative_type {
+     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
+     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
+     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
++    COMMON_SPECULATIVE_TYPE_SESSION,        // suffix index over earlier requests; drafts what followed the longest match
+     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
+ };
+ 
+diff --git a/common/llama-session-index.h b/common/llama-session-index.h
+new file mode 100644
+index 0000000..89bcfdf
+--- /dev/null
++++ b/common/llama-session-index.h
+@@ -0,0 +1,282 @@
++#pragma once
++
++// Longest earlier copy of the text so far, across every sequence this
++// server has seen. A match proposes the tokens that followed it. Adding a
++// token is amortized constant time. Past `capacity` tokens the older half
++// is forgotten and the index is rebuilt, which keeps it near a hundred
++// bytes per token held.
++
++#include <cstddef>
++#include <cstdint>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++struct llama_session_index {
++    static constexpr uint32_t NONE = UINT32_MAX;
++    // Deeper states stand for short suffixes and keep an older occurrence.
++    static constexpr size_t RECENCY_DEPTH = 64;
++
++    struct node {
++        uint32_t len       = 0;
++        uint32_t link      = NONE;
++        uint32_t first_out = NONE;
++        uint32_t recent    = NONE;
++        uint32_t earlier   = NONE;
++    };
++
++    std::vector<uint32_t> tokens;
++    std::vector<node> nodes;
++    std::unordered_map<uint64_t, uint32_t> edges;
++    // Each state's tokens as a linked list, so a state can be cloned.
++    std::vector<std::pair<uint32_t, uint32_t>> out;
++    uint32_t last = 0;
++    size_t capacity = 1u << 18;
++    // Shortest match, counting the token about to run, worth drafting from.
++    size_t min_match = 3;
++
++    explicit llama_session_index(size_t capacity_in = 1u << 18) : capacity(capacity_in < 2 ? 2 : capacity_in) {
++        clear();
++    }
++
++    size_t len() const { return tokens.size(); }
++
++    void clear() {
++        tokens.clear();
++        nodes.clear();
++        edges.clear();
++        out.clear();
++        nodes.push_back(node{});
++        last = 0;
++    }
++
++    void extend(const uint32_t * data, size_t n) {
++        for (size_t i = 0; i < n; ++i) {
++            if (tokens.size() == capacity) {
++                const size_t mid = capacity / 2;
++                std::vector<uint32_t> keep(tokens.begin() + mid, tokens.end());
++                clear();
++                for (uint32_t t : keep) {
++                    push(t);
++                }
++            }
++            push(data[i]);
++        }
++    }
++
++    // Up to `limit` tokens that followed the latest earlier occurrence of
++    // the longest suffix of the history that continues with `next`.
++    std::vector<uint32_t> draft(uint32_t next, size_t limit) const {
++        uint32_t v = last;
++        while (v != NONE && edges.find(key(v, next)) == edges.end()) {
++            v = nodes[v].link;
++        }
++        if (v == NONE || (size_t) nodes[v].len < (min_match > 0 ? min_match - 1 : 0)) {
++            return {};
++        }
++        const node & found = nodes[edges.at(key(v, next))];
++        const size_t n = tokens.size();
++        const uint32_t ends[2] = { found.recent, found.earlier };
++        for (uint32_t end : ends) {
++            if (end == NONE) {
++                continue;
++            }
++            const size_t start = (size_t) end + 1;
++            if (start >= n) {
++                continue;
++            }
++            const size_t stop = start + limit < n ? start + limit : n;
++            return std::vector<uint32_t>(tokens.begin() + start, tokens.begin() + stop);
++        }
++        return {};
++    }
++
++private:
++    static uint64_t key(uint32_t from, uint32_t token) {
++        return ((uint64_t) from << 32) | token;
++    }
++
++    uint32_t new_node(uint32_t len, uint32_t link, uint32_t recent, uint32_t earlier) {
++        nodes.push_back(node{ len, link, NONE, recent, earlier });
++        return (uint32_t) (nodes.size() - 1);
++    }
++
++    void add_edge(uint32_t from, uint32_t token, uint32_t to) {
++        edges.insert_or_assign(key(from, token), to);
++        out.push_back({ token, nodes[from].first_out });
++        nodes[from].first_out = (uint32_t) (out.size() - 1);
++    }
++
++    void push(uint32_t c) {
++        const uint32_t end = (uint32_t) tokens.size();
++        tokens.push_back(c);
++        const uint32_t cur = new_node(nodes[last].len + 1, NONE, end, NONE);
++        uint32_t p = last;
++        while (p != NONE && edges.find(key(p, c)) == edges.end()) {
++            add_edge(p, c, cur);
++            p = nodes[p].link;
++        }
++        const uint32_t link = p == NONE ? 0 : link_of(p, c);
++        nodes[cur].link = link;
++        last = cur;
++
++        uint32_t s = link;
++        for (size_t i = 0; i < RECENCY_DEPTH; ++i) {
++            if (s == 0) {
++                break;
++            }
++            node & nd = nodes[s];
++            nd.earlier = nd.recent;
++            nd.recent = end;
++            s = nd.link;
++        }
++    }
++
++    // The state for the strings of `q` no longer than len(p) + 1, which now
++    // also end at the new token `c`.
++    uint32_t link_of(uint32_t p, uint32_t c) {
++        const uint32_t q = edges.at(key(p, c));
++        if (nodes[p].len + 1 == nodes[q].len) {
++            return q;
++        }
++        const uint32_t link = nodes[q].link;
++        const uint32_t recent = nodes[q].recent;
++        const uint32_t earlier = nodes[q].earlier;
++        const uint32_t clone = new_node(nodes[p].len + 1, link, recent, earlier);
++        uint32_t e = nodes[q].first_out;
++        while (e != NONE) {
++            const auto edge = out[e];
++            add_edge(clone, edge.first, edges.at(key(q, edge.first)));
++            e = edge.second;
++        }
++        while (p != NONE && edges.find(key(p, c)) != edges.end() && edges.at(key(p, c)) == q) {
++            edges.insert_or_assign(key(p, c), clone);
++            p = nodes[p].link;
++        }
++        nodes[q].link = clone;
++        return clone;
++    }
++};
++
++#ifdef LLAMA_SESSION_INDEX_TEST
++#include <cstdio>
++#include <cstdlib>
++
++static std::vector<uint32_t> session_expected(const std::vector<uint32_t> & history, uint32_t next, size_t limit, size_t min_match) {
++    std::vector<uint32_t> text = history;
++    text.push_back(next);
++    const size_t n = history.size();
++    auto occurs = [&](size_t len) {
++        std::vector<size_t> starts;
++        if (len > n) {
++            return starts;
++        }
++        const uint32_t * suffix = text.data() + (text.size() - len);
++        for (size_t i = n - len + 1; i-- > 0; ) {
++            bool same = true;
++            for (size_t k = 0; k < len; ++k) {
++                if (history[i + k] != suffix[k]) {
++                    same = false;
++                    break;
++                }
++            }
++            if (same) {
++                starts.push_back(i + len);
++            }
++            if (i == 0) {
++                break;
++            }
++        }
++        return starts;
++    };
++    size_t found = 0;
++    bool any = false;
++    for (size_t len = n; len >= 1; --len) {
++        if (!occurs(len).empty()) {
++            found = len;
++            any = true;
++            break;
++        }
++        if (len == 1) {
++            break;
++        }
++    }
++    if (!any || found < min_match) {
++        return {};
++    }
++    for (size_t start : occurs(found)) {
++        if (start < n) {
++            const size_t stop = start + limit < n ? start + limit : n;
++            return std::vector<uint32_t>(history.begin() + start, history.begin() + stop);
++        }
++    }
++    return {};
++}
++
++static bool session_eq(const std::vector<uint32_t> & a, const std::vector<uint32_t> & b) {
++    return a == b;
++}
++
++int main() {
++    {
++        llama_session_index index(64);
++        index.min_match = 2;
++        const uint32_t hist[] = { 1, 2, 3, 4, 9, 9, 2, 3, 5, 7, 1, 2 };
++        index.extend(hist, sizeof(hist) / sizeof(hist[0]));
++        if (!session_eq(index.draft(3, 3), { 4, 9, 9 })) {
++            std::fputs("longest latest match should continue 1,2,3 with 4,9,9\n", stderr);
++            return 1;
++        }
++        const uint32_t more[] = { 3, 8, 8, 2 };
++        index.extend(more, 4);
++        if (!session_eq(index.draft(3, 2), { 8, 8 })) {
++            std::fputs("a newer 2,3 should continue with 8,8\n", stderr);
++            return 1;
++        }
++    }
++    {
++        llama_session_index index(8);
++        index.min_match = 2;
++        const uint32_t hist[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9 };
++        index.extend(hist, 9);
++        if (index.len() != 5) {
++            std::fputs("a full index should keep the newer half\n", stderr);
++            return 1;
++        }
++        if (!index.draft(2, 2).empty()) {
++            std::fputs("the forgotten half should not draft\n", stderr);
++            return 1;
++        }
++        const uint32_t five = 5;
++        index.extend(&five, 1);
++        if (!session_eq(index.draft(6, 2), { 7, 8 })) {
++            std::fputs("the kept half should still draft\n", stderr);
++            return 1;
++        }
++    }
++    {
++        uint64_t rng = 12345;
++        auto random = [&](uint64_t m) {
++            rng = rng * 6364136223846793005ull + 1442695040888963407ull;
++            return (uint32_t) ((rng >> 33) % m);
++        };
++        for (uint64_t alphabet : { 2ull, 3ull, 5ull }) {
++            llama_session_index index(1u << 12);
++            index.min_match = 2;
++            std::vector<uint32_t> history;
++            for (int step = 0; step < 400; ++step) {
++                const uint32_t t = random(alphabet);
++                index.extend(&t, 1);
++                history.push_back(t);
++                const uint32_t next = random(alphabet);
++                if (!session_eq(index.draft(next, 6), session_expected(history, next, 6, 2))) {
++                    std::fprintf(stderr, "draft disagreed with brute force at step %d\n", step);
++                    return 1;
++                }
++            }
++        }
++    }
++    std::puts("session ok");
++    return 0;
++}
++#endif
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 078bfd9..58ef678 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -165,6 +165,16 @@ struct common_sampler {
+         cur_p = { cur.data(), cur.size(), -1, false };
+     }
+ 
++    void set_logits_row(const float * logits, int32_t n_vocab) {
++        GGML_ASSERT(logits != nullptr);
++        GGML_ASSERT(n_vocab > 0);
++        cur.resize(n_vocab);
++        for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
++            cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
++        }
++        cur_p = { cur.data(), cur.size(), -1, false };
++    }
++
+     common_time_meas tm() {
+         return common_time_meas(t_total_us, params.no_perf);
+     }
+@@ -695,6 +705,61 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+     return id;
+ }
+ 
++llama_token common_sampler_sample_logits(struct common_sampler * gsmpl, const float * logits, int32_t n_vocab, bool grammar_first) {
++    const auto tm = gsmpl->tm();
++
++    llama_token id = LLAMA_TOKEN_NULL;
++
++    auto & grmr    = gsmpl->grmr;
++    auto & rbudget = gsmpl->rbudget;
++    auto & chain   = gsmpl->chain;
++    auto & cur_p   = gsmpl->cur_p;
++
++    gsmpl->set_logits_row(logits, n_vocab);
++
++    llama_sampler_apply(rbudget, &cur_p);
++
++    if (grammar_first && grammar_should_apply(gsmpl)) {
++        llama_sampler_apply(grmr, &cur_p);
++    }
++
++    llama_sampler_apply(chain, &cur_p);
++
++    id = cur_p.data[cur_p.selected].id;
++
++    if (grammar_first || !grammar_should_apply(gsmpl)) {
++        return id;
++    }
++
++    {
++        llama_token_data       single_token_data       = { id, 1.0f, 0.0f };
++        llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
++
++        llama_sampler_apply(grmr, &single_token_data_array);
++
++        const bool is_valid = single_token_data_array.data[0].logit != -INFINITY;
++        if (is_valid) {
++            return id;
++        }
++    }
++
++    gsmpl->set_logits_row(logits, n_vocab);
++
++    llama_sampler_apply(rbudget, &cur_p);
++
++    if (grammar_should_apply(gsmpl)) {
++        llama_sampler_apply(grmr, &cur_p);
++    }
++
++    llama_sampler_apply(chain, &cur_p);
++
++    GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
++
++    id = cur_p.data[cur_p.selected].id;
++
++    return id;
++}
++
+ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
+     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+ 
+@@ -868,6 +933,8 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl) {
+     return common_reasoning_budget_force(gsmpl->rbudget);
+ }
+ 
++}
++
+ // helpers
+ 
+ llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort) {
+diff --git a/common/sampling.h b/common/sampling.h
+index f19bd27..45c31d4 100644
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -67,6 +67,9 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
+ //
+ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
+ 
++// sample from a logit row kept with the prompt, rather than a context batch index
++llama_token common_sampler_sample_logits(struct common_sampler * gsmpl, const float * logits, int32_t n_vocab, bool grammar_first = false);
++
+ // generalized version of common_sampler_sample
+ //
+ // will cross-reference the sampled tokens with a batch of draft tokens and accept those that match
+@@ -96,6 +99,7 @@ uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
+ // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
+ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
+ 
++
+ // helpers
+ 
+ // access the internal list of current candidate tokens
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 478a4bc..abf9991 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1,11 +1,13 @@
+ #include "speculative.h"
+ 
++
+ #include "common.h"
+ #include "ggml.h"
+ #include "ggml-cpp.h"
+ #include "llama.h"
+ #include "../src/llama-ext.h"
+ #include "log.h"
++#include "llama-session-index.h"
+ #include "ngram-cache.h"
+ #include "ngram-map.h"
+ #include "ngram-mod.h"
+@@ -14,6 +16,7 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <fstream>
+ #include <iomanip>
+@@ -83,7 +86,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
+     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
+     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
+     {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
+-    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
++    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
++    {"session",        COMMON_SPECULATIVE_TYPE_SESSION}
+ };
+ 
+ static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
+@@ -353,6 +357,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+     void draft(common_speculative_draft_params_vec & dparams) override {
+         auto & ctx_dft = params.ctx_dft;
+ 
++
+         batch.clear();
+ 
+         // keep track of which sequences are still drafting
+@@ -460,6 +465,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+                 break;
+             }
+ 
++
+             ++i;
+         }
+ 
+@@ -2934,6 +2940,122 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+     }
+ };
+ 
++// Drafts the tokens that followed the longest earlier copy of the current
++// suffix. The copy can be in this prompt or in an earlier request. A draft
++// that misses outright waits, and the wait doubles each time, so a stretch
++// of new text is not checked on every token.
++struct common_speculative_impl_session : public common_speculative_impl {
++    static constexpr int k_max_draft = 8;
++    static constexpr int k_max_pause = 16;
++
++    llama_session_index index;
++
++    struct seq_info {
++        size_t i_last = 0;
++        int draft_len = k_max_draft;
++        int pause = 0;
++        int paused_for = 0;
++        size_t n_draft_last = 0;
++    };
++
++    std::vector<seq_info> sinfos;
++
++    common_speculative_impl_session(uint32_t n_seq)
++        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_SESSION, n_seq, k_max_draft) {
++        sinfos.resize(n_seq);
++        SPC_INF("%s", "session lookup drafts repeated text from earlier requests (LLAMA_RAD1=0 disables it)\n");
++    }
++
++    void feed(llama_seq_id seq_id, const llama_tokens & prompt) {
++        auto & s = sinfos[seq_id];
++        if (prompt.size() < s.i_last) {
++            s.i_last = 0;
++        }
++        if (prompt.size() <= s.i_last) {
++            return;
++        }
++        std::vector<uint32_t> fresh;
++        fresh.reserve(prompt.size() - s.i_last);
++        for (size_t i = s.i_last; i < prompt.size(); ++i) {
++            if (prompt[i] >= 0) {
++                fresh.push_back((uint32_t) prompt[i]);
++            }
++        }
++        index.extend(fresh.data(), fresh.size());
++        s.i_last = prompt.size();
++    }
++
++    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
++        GGML_ASSERT(seq_id < (llama_seq_id) n_seq);
++        sinfos[seq_id].i_last = 0;
++        feed(seq_id, prompt);
++    }
++
++    bool process(const common_batch & /*batch*/) override {
++        return true;
++    }
++
++    void draft_one(llama_seq_id seq_id, common_speculative_draft_params & dp) {
++        auto & s = sinfos[seq_id];
++        auto & result = *dp.result;
++        feed(seq_id, *dp.prompt);
++        s.n_draft_last = 0;
++        if (s.paused_for > 0) {
++            s.paused_for--;
++            return;
++        }
++        if (dp.id_last < 0) {
++            return;
++        }
++        size_t limit = (size_t) s.draft_len;
++        if (dp.n_max > 0 && (size_t) dp.n_max < limit) {
++            limit = (size_t) dp.n_max;
++        }
++        if (limit == 0) {
++            return;
++        }
++        const std::vector<uint32_t> drafted = index.draft((uint32_t) dp.id_last, limit);
++        result.resize(drafted.size());
++        for (size_t i = 0; i < drafted.size(); ++i) {
++            result[i] = (llama_token) drafted[i];
++        }
++        s.n_draft_last = result.size();
++    }
++
++    void draft(common_speculative_draft_params_vec & dparams) override {
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            auto & dp = dparams[seq_id];
++            if (!dp.drafting) {
++                continue;
++            }
++            draft_one(seq_id, dp);
++        }
++    }
++
++    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
++        if (is_other) {
++            return;
++        }
++        GGML_ASSERT(seq_id < (llama_seq_id) n_seq);
++        auto & s = sinfos[seq_id];
++        if (s.n_draft_last == 0) {
++            return;
++        }
++        if (n_accepted >= s.n_draft_last) {
++            s.draft_len = std::min(s.draft_len * 2, k_max_draft);
++        } else {
++            s.draft_len = (int) n_accepted + 1;
++        }
++        if (n_accepted == 0) {
++            s.pause = std::clamp(s.pause * 2, 1, k_max_pause);
++            s.paused_for = s.pause;
++        } else {
++            s.pause = 0;
++        }
++        s.n_draft_last = 0;
++    }
++};
++
+ struct common_speculative {
+     common_speculative_draft_params_vec dparams;
+ 
+@@ -3004,6 +3126,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
+         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
+         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
+         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
++        case COMMON_SPECULATIVE_TYPE_SESSION:        return "session";
+         default:                                     return "unknown";
+     }
+ }
+@@ -3107,11 +3230,24 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
+             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+                 n_max = std::max(n_max, (int32_t) 8);
+                 break;
++            case COMMON_SPECULATIVE_TYPE_SESSION:
++                n_max = std::max(n_max, (int32_t) common_speculative_impl_session::k_max_draft);
++                break;
+             case COMMON_SPECULATIVE_TYPE_NONE:
+             case COMMON_SPECULATIVE_TYPE_COUNT:
+                 break;
+         }
+     }
++    // common_speculative_init appends SESSION for a single "none" unless
++    // LLAMA_RAD1 starts with 0. This runs first, while the server sizes
++    // n_outputs_max. A verify of k_max_draft tokens plus the target token
++    // has to fit, or output_reserve aborts the process.
++    if (spec->types.size() == 1 && spec->types[0] == COMMON_SPECULATIVE_TYPE_NONE) {
++        const char * env = std::getenv("LLAMA_RAD1");
++        if (env == nullptr || env[0] != '0') {
++            n_max = std::max(n_max, (int32_t) common_speculative_impl_session::k_max_draft);
++        }
++    }
+ 
+     return n_max;
+ }
+@@ -3378,6 +3514,17 @@ common_speculative_output_limits common_speculative_get_output_limits(
+ // initialization of the speculative decoding system
+ //
+ common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq) {
++    // With no drafter chosen, guess from earlier text. An explicit type, including
++    // "none", is left as the caller set it. LLAMA_RAD1=0 is the same as "none".
++    // common_speculative_n_max reserves k_max_draft rows for this same case.
++    const bool only_none = params.types.size() == 1 && params.types[0] == COMMON_SPECULATIVE_TYPE_NONE;
++    if (only_none) {
++        const char * env = std::getenv("LLAMA_RAD1");
++        if (env == nullptr || env[0] != '0') {
++            params.types.push_back(COMMON_SPECULATIVE_TYPE_SESSION);
++        }
++    }
++
+     // Compute the implementations to use based on the config and their order of preference
+     std::vector<common_speculative_config> configs = {}; // list of speculative configs to try
+     {
+@@ -3398,10 +3545,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+         };
+ 
+         // when adding a new type - update here the logic above
+-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
++        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
+ 
+         // this list here defines the priority of the speculators
+         // the one with highest priority are listed first
++        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_SESSION);
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
+@@ -3513,6 +3661,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+                 impls.push_back(create_state_ngram_cache(config, n_seq));
+                 break;
+             }
++            case COMMON_SPECULATIVE_TYPE_SESSION: {
++                impls.push_back(std::make_unique<common_speculative_impl_session>(n_seq));
++                break;
++            }
+             default:
+                 break;
+         }
+@@ -3532,6 +3684,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
++            case COMMON_SPECULATIVE_TYPE_SESSION:
+                 return false;
+             default:
+                 return true;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 9f73ef3..a7771b3 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4,6 +4,7 @@
+ #include "base64.hpp"
+ #include "server-chat.h"
+ #include "server-common.h"
++#include "server-prefill.h"
+ #include "server-decision.h"
+ #include "server-http.h"
+ #include "server-task.h"
+@@ -12,6 +13,7 @@
+ #include "server-schema.h"
+ #include "server-slot-sched.h"
+ #include "server-settle.h"
++#include "server-prompt-logits.h"
+ #include "server-stream.h"
+ 
+ #include "build-info.h"
+@@ -64,6 +66,14 @@ static int32_t mark_grid_from_every(int32_t every, bool needs_mark, size_t recur
+     return every > 0 ? every : 0;
+ }
+ 
++static uint64_t prompt_logits_hash_tokens(const server_tokens & tokens, int32_t n) {
++    uint64_t h = llama_prompt_logits_fnv_init();
++    for (int32_t i = 0; i < n; ++i) {
++        h = llama_prompt_logits_mix(h, tokens[i]);
++    }
++    return llama_prompt_logits_fnv_finish(h);
++}
++
+ static uint64_t estimate_mmproj_file_bytes(const char * path) {
+     llama_model_params mp = llama_model_default_params();
+     mp.no_alloc  = true;
+@@ -410,6 +420,21 @@ struct server_slot {
+     int32_t settle_to      = 0;
+     int64_t t_settle_ms    = 0;
+ 
++    // Logits after prompt_logits_n tokens. prompt_logits_k < 0 is the whole
++    // vocabulary; a positive k is a row that contains that top-k and is -inf
++    // elsewhere. The hash is those tokens, so a different prompt cannot reuse it.
++    std::vector<float> prompt_logits;
++    int32_t  prompt_logits_n    = 0;
++    int32_t  prompt_logits_k    = 0;
++    uint64_t prompt_logits_hash = 0;
++
++    void clear_prompt_logits() {
++        prompt_logits.clear();
++        prompt_logits_n    = 0;
++        prompt_logits_k    = 0;
++        prompt_logits_hash = 0;
++    }
++
+     // generation props
+     int32_t n_ctx   = 0;  // context size per slot
+     int32_t n_keep  = 0;
+@@ -544,6 +569,10 @@ struct server_slot {
+             if (cur_size_tgt == 0 || payload > prompt_cache.warm->budget()) {
+                 return;
+             }
++            payload += (uint64_t) prompt.logits.size() * sizeof(float);
++            if (payload > prompt_cache.warm->budget()) {
++                return;
++            }
+             try {
+                 llama_warm_entry ent;
+                 const auto & toks = prompt.tokens.get_tokens();
+@@ -572,6 +601,10 @@ struct server_slot {
+                     c.spec = ck->data_spec;
+                     ent.ckpts.push_back(std::move(c));
+                 }
++                ent.logits      = prompt.logits;
++                ent.logits_n    = prompt.logits_n;
++                ent.logits_k    = prompt.logits_k;
++                ent.logits_hash = prompt.logits_hash;
+                 ent.prefill_s   = saved != nullptr ? saved->prefill_s : prompt_cache.cost.token_s;
+                 prompt_cache.warm->store(std::move(ent));
+             } catch (const std::bad_alloc &) {
+@@ -579,6 +612,21 @@ struct server_slot {
+             }
+         };
+ 
++        prompt.logits.clear();
++        prompt.logits_n    = 0;
++        prompt.logits_k    = 0;
++        prompt.logits_hash = 0;
++        if (ctx_tgt != nullptr && prompt_logits_hash != 0 && prompt_logits_n > 0 &&
++                prompt_logits_n == (int32_t) prompt.tokens.size() && !prompt_logits.empty()) {
++            const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_tgt)));
++            if ((int32_t) prompt_logits.size() == n_vocab) {
++                prompt.logits      = prompt_logits;
++                prompt.logits_n    = prompt_logits_n;
++                prompt.logits_k    = prompt_logits_k;
++                prompt.logits_hash = prompt_logits_hash;
++            }
++        }
++
+         auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+         if (cur == nullptr) {
+             save_disk(nullptr);
+@@ -604,6 +652,11 @@ struct server_slot {
+         bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
+         if (!res) {
+             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
++        } else if (prompt.logits_hash != 0 && prompt.logits_n == (int32_t) prompt.tokens.size() && !prompt.logits.empty()) {
++            prompt_logits      = prompt.logits;
++            prompt_logits_n    = prompt.logits_n;
++            prompt_logits_k    = prompt.logits_k;
++            prompt_logits_hash = prompt.logits_hash;
+         }
+ 
+         return res;
+@@ -617,6 +670,7 @@ struct server_slot {
+         prompt.clear();
+ 
+         shares_cells = false;
++        clear_prompt_logits();
+         settle_trusted = -1;
+         settle_cell    = -1;
+         settle_to      = 0;
+@@ -2646,6 +2700,8 @@ private:
+ 
+         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
+         if (!are_lora_equal(task_loras, slot.prompt.lora)) {
++            // the saved row was scored with the previous adapter
++            slot.clear_prompt_logits();
+             // if lora has changed, check to see if the cache should be cleared
+             if (lora_should_clear_cache(slot.prompt.lora, task_loras)) {
+                 SLT_TRC(slot, "clearing cache for lora change. %zu loras -> %zu loras\n", slot.prompt.lora.size(), task_loras.size());
+@@ -3142,6 +3198,11 @@ private:
+         res->n_prompt_tokens       = slot.task->n_tokens();
+         res->n_prompt_tokens_cache = slot.stats.n_prompt_cached;
+         res->n_tokens_cached       = slot.prompt.n_tokens();
++        // A draft that has not entered the prompt loop still holds the previous
++        // request. Those tokens are not this draft.
++        if (slot.task->params.prefill_only && slot.state == SLOT_STATE_STARTED) {
++            res->n_tokens_cached = 0;
++        }
+         res->has_new_line          = slot.has_new_line;
+         res->stopping_word         = slot.stopping_word;
+         res->stop                  = slot.stop;
+@@ -3741,6 +3802,20 @@ private:
+     }
+ 
+     // returns false to decline the task, it is offered again after the decode is done
++    // Stop every draft and leave its evaluated tokens in the slot. The next
++    // task selects that slot by the shared prefix. Safe only between batches:
++    // process_single_task declines work while a decode is in progress.
++    void yield_prefill_slots() {
++        for (auto & slot : slots) {
++            if (!slot.is_processing() || !slot.task || !slot.task->params.prefill_only) {
++                continue;
++            }
++            SLT_INF(slot, "%s", "prefill gives way\n");
++            send_final_response(slot);
++            slot.release();
++        }
++    }
++
+     bool process_single_task(server_task && task, bool is_yielding) {
+         // while yielding, an encode / decode is running and only reading the server state is safe
+         if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
+@@ -3772,7 +3847,17 @@ private:
+                     }
+ 
+                     const int id_task = task.id;
++                    const bool draft = task.params.prefill_only;
+ 
++                    // A draft stays behind work that is already waiting for a slot.
++                    if (draft && queue_tasks.has_deferred_task()) {
++                        SRV_DBG("prefill waits behind a deferred task, id_task = %d\n", id_task);
++                        queue_tasks.defer(std::move(task));
++                        break;
++                    }
++                    // Free the draft before selection so this task can reuse its prefix
++                    // instead of landing on an empty slot.
++                    yield_prefill_slots();
+ 
+                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+ 
+@@ -3820,9 +3905,11 @@ private:
+                             SRV_ERR("failed to launch slot with parent task, id_task = %d\n", id_task);
+                             break; // drop the task
+                         }
++                        if (is_gen_task && !draft) {
+                     } else if (!launch_slot_with_task(*slot, std::move(task))) {
+                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
+                         break; // drop the task
++                    } else if (is_gen_task && !draft) {
+                     }
+ 
+                     if (donor.id_slot != -1) {
+@@ -4076,6 +4163,7 @@ private:
+                         }
+ 
+                         slot->prompt.clear();
++                        slot->clear_prompt_logits();
+                         slot->prompt.tokens = std::move(restored);
+                     } catch (const std::exception & err) {
+                         slot->prompt_clear();
+@@ -4771,6 +4859,104 @@ private:
+         });
+     }
+ 
++    // Full attention can drop the tail and still be at the end of the prompt.
++    // A sliding window or a recurrent state cannot.
++    bool prompt_logits_attention() const {
++        return n_swa == 0
++                && model_tgt
++                && !llama_model_is_recurrent(model_tgt)
++                && !llama_model_is_hybrid(model_tgt);
++    }
++
++    void save_prompt_logits(server_slot & slot, int32_t tok_idx) {
++        // a draft context has to see every prompt token, so this row would never be used
++        if (ctx_dft || !llama_prompt_logits_on() || !prompt_logits_attention()) {
++            return;
++        }
++        if (!slot.task || slot.prompt.tokens.has_mtmd || lora_all_alora(slot.lora)) {
++            return;
++        }
++        if (slot.task->type != SERVER_TASK_TYPE_COMPLETION && slot.task->type != SERVER_TASK_TYPE_INFILL) {
++            return;
++        }
++        if (slot.task->params.sampling.backend_sampling) {
++            return;
++        }
++        if (slot.prompt.n_tokens() <= 0 || slot.prompt.n_tokens() != slot.task->n_tokens() || tok_idx < 0) {
++            return;
++        }
++        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
++        if (n_vocab <= 0) {
++            return;
++        }
++        const float * row = llama_get_logits_ith(ctx_tgt, tok_idx);
++        if (!row) {
++            return;
++        }
++        const int32_t n = slot.prompt.n_tokens();
++        const int32_t k = shortlist_k_for(slot.task->params.sampling);
++        slot.prompt_logits.assign(row, row + n_vocab);
++        slot.prompt_logits_n    = n;
++        slot.prompt_logits_k    = k == 0 ? -1 : k;
++        slot.prompt_logits_hash = prompt_logits_hash_tokens(slot.prompt.tokens, n);
++        SLT_DBG(slot, "saved the logits after %d prompt tokens\n", n);
++    }
++
++    // The prompt is already in the cache. Sample its saved row and let the
++    // next batch run the chosen token.
++    void reuse_prompt_logits(server_slot & slot) {
++        slot.i_batch = -1;
++        const llama_pos p0 = slot.prompt.tokens.pos_next();
++        SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
++        slot.mem.seq_rm(slot.id, p0, -1);
++        SLT_INF(slot, "repeated prompt of %d tokens keeps its logits\n", slot.prompt.n_tokens());
++
++        if (slot.task->params.prefill_only) {
++            slot.state = SLOT_STATE_DONE_PROMPT;
++            send_final_response(slot);
++            slot.release();
++            return;
++        }
++
++        slot.init_sampler();
++        slot.state = SLOT_STATE_GENERATING;
++        if (slot.can_speculate()) {
++            common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
++        }
++
++        llama_token id;
++        {
++            scoped_timer timer(t_sampl, n_sampl);
++            id = common_sampler_sample_logits(slot.smpl.get(), slot.prompt_logits.data(), (int32_t) slot.prompt_logits.size());
++        }
++        common_sampler_accept(slot.smpl.get(), id, true);
++
++        const int64_t t_now = ggml_time_us();
++        slot.stats.n_gen += 1;
++        if (slot.stats.n_gen == 1) {
++            slot.stats.update_prompt_last();
++            slot.t_print_last = t_now;
++            slot.n_gen_last   = 0;
++        }
++        slot.stats.update_gen_last();
++
++        const bool special = params_base.special ||
++                slot.task->params.sampling.preserved_tokens.find(id) != slot.task->params.sampling.preserved_tokens.end();
++
++        completion_token_output result;
++        result.tok          = id;
++        result.text_to_send = common_token_to_piece(slot.ctx_tgt, id, special);
++        result.prob         = 1.0f;
++
++        if (!process_token(result, slot)) {
++            slot.print_timings();
++            send_final_response(slot);
++            slot.release();
++            return;
++        }
++        slot.print_timings_tg();
++    }
++
+     void pre_decode() {
+         start_waiting_slots();
+         // the recomputed tokens of a paused request are decoded by now, it goes on where it was
+@@ -4851,6 +5037,7 @@ private:
+                     new_tokens.resize(slot.prompt.tokens.size() - n_discard);
+ 
+                     slot.prompt.clear();
++                    slot.clear_prompt_logits();
+                     slot.prompt.tokens.insert(new_tokens);
+                 }
+ 
+@@ -5359,7 +5546,45 @@ private:
+                         }
+ 
+                         // [TAG_PROMPT_LOGITS]
+-                        if (n_past == slot.task->n_tokens() && n_past > 0) {
++                        // The sampler reads a context row, so a full cache hit used to
++                        // rewind one token just to produce it. The saved row is that
++                        // token. A masked row is only enough when this sampler's top-k
++                        // fits inside it.
++                        const int32_t n_prompt = slot.task->n_tokens();
++                        const bool lengths = llama_prompt_logits_match(n_past, n_prompt, slot.prompt_logits_n);
++                        uint64_t hashed = 0;
++                        if (lengths && (int32_t) input_tokens.size() >= n_prompt) {
++                            hashed = prompt_logits_hash_tokens(input_tokens, n_prompt);
++                        }
++                        const int32_t need_k = shortlist_k_for(slot.task->params.sampling);
++                        const bool text =
++                                slot.task->type == SERVER_TASK_TYPE_COMPLETION ||
++                                slot.task->type == SERVER_TASK_TYPE_INFILL;
++                        const bool logits_hit = llama_prompt_logits_on()
++                                && prompt_logits_attention()
++                                && text
++                                && ctx_dft == nullptr
++                                && !slot.task->is_child()
++                                && slot.task->n_tokens_shared == 0
++                                && slot.task->params.sampling.n_probs <= 0
++                                && !slot.task->params.sampling.backend_sampling
++                                && !slot.prompt.tokens.has_mtmd
++                                && !lora_all_alora(slot.lora)
++                                && slot.smpl
++                                && lengths
++                                && hashed == slot.prompt_logits_hash
++                                && llama_prompt_logits_cover(slot.prompt_logits_k, need_k)
++                                && (int32_t) slot.prompt_logits.size() == llama_vocab_n_tokens(vocab);
++
++                        if (slot.prompt_logits_n > 0 && !logits_hit) {
++                            const bool diverged  = n_past < slot.prompt_logits_n;
++                            const bool different = lengths && hashed != slot.prompt_logits_hash;
++                            if (diverged || different) {
++                                slot.clear_prompt_logits();
++                            }
++                        }
++
++                        if (n_past == n_prompt && n_past > 0 && !logits_hit) {
+                             SLT_WRN(slot, "need to evaluate at least 1 token for each active slot (n_past = %d, task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
+                             n_past--;
+                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
+@@ -5382,6 +5607,10 @@ private:
+                                 send_partial_response(slot, {}, false, true);
+                             }
+                         }
++
++                        if (logits_hit) {
++                            reuse_prompt_logits(slot);
++                            return;
+                         }
+                     } // end of SLOT_STATE_STARTED
+ 
+@@ -5994,6 +6223,18 @@ private:
+             }
+ 
+             if (slot.state == SLOT_STATE_DONE_PROMPT) {
++                save_prompt_logits(slot, slot.i_batch - off);
++
++                // n_predict == 0 still has a budget while n_gen == 0, so a normal
++                // completion would sample one token and append it to the cache.
++                // A draft must stop on the prompt or the next request's prefix breaks.
++                if (slot.task->params.prefill_only) {
++                    send_final_response(slot);
++                    slot.release();
++                    slot.i_batch = -1;
++                    return;
++                }
++
+                 if (slot.task->type == SERVER_TASK_TYPE_EMBEDDING) {
+                     // prompt evaluated for embedding
+                     send_embedding(slot, batch.view);
+@@ -6565,6 +6806,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+             task.id_slot = json_value(data, "id_slot", -1);
+             sse_ping_interval = task.params.sse_ping_interval;
+ 
++            // Set after the schema so a client cache_prompt/stream/n_predict cannot
++            // turn the draft into a one-token completion.
++            if (json_value(data, "prefill_only", false)) {
++                task.params.prefill_only = true;
++                task.params.n_predict    = 0;
++                task.params.stream       = false;
++                task.params.cache_prompt = true;
++                task.params.n_cmpl       = 1;
++            }
+ 
+             // OAI-compat
+             task.params.res_type          = res_type;
+@@ -7247,6 +7497,71 @@ void server_routes::init_routes() {
+             session);
+     };
+ 
++    // POST /prefill and /v1/prefill. Body is a chat request. The last message
++    // is cut before its last word, the template is rendered, and the prompt is
++    // truncated at U+F8FF so the cache is a prefix of the finished request.
++    this->post_prefill = [this](const server_http_req & req) {
++        auto fail = [this](const std::string & message) {
++            auto res = create_response();
++            res->error(format_error_response(message, ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        };
++
++        json body = json::parse(req.body);
++        if (!body.contains("messages") || !body.at("messages").is_array() || body.at("messages").empty()) {
++            return fail("prefill requires a messages array");
++        }
++        json & last = body.at("messages").back();
++        if (!last.is_object() || !last.contains("content") || !last.at("content").is_string()) {
++            return fail("prefill needs text in the last message");
++        }
++        last["content"] = llama_prefill_before_last_word(last.at("content").get<std::string>()) + LLAMA_PREFILL_END;
++
++        std::vector<raw_buffer> files;
++        common_chat_session session;
++        json parsed = oaicompat_chat_params_parse(
++            ctx_server.vocab,
++            body,
++            meta->chat_params,
++            files,
++            session);
++        if (!files.empty()) {
++            return fail("prefill does not cache prompts with media");
++        }
++        std::string prompt = json_value(parsed, "prompt", std::string());
++        const auto end = prompt.rfind(LLAMA_PREFILL_END);
++        if (end == std::string::npos) {
++            return fail("the chat template dropped the draft");
++        }
++        prompt.resize(end);
++        if (prompt.empty()) {
++            auto res = create_response();
++            res->ok(json{{"object", "prefill"}, {"cached_tokens", 0}, {"prompt_tokens", 0}});
++            return res;
++        }
++        parsed["prompt"]        = prompt;
++        parsed["n_predict"]     = 0;
++        parsed["stream"]        = false;
++        parsed["cache_prompt"]  = true;
++        parsed["prefill_only"]  = true;
++
++        auto res = handle_completions_impl(
++            req,
++            SERVER_TASK_TYPE_COMPLETION,
++            parsed,
++            files,
++            TASK_RESPONSE_TYPE_NONE,
++            session);
++        if (res->status != 200 || res->data.empty()) {
++            return res;
++        }
++        const json done = json::parse(res->data);
++        res->ok(json{
++            {"object",         "prefill"},
++            {"cached_tokens",  json_value(done, "tokens_cached", 0)},
++            {"prompt_tokens",  json_value(done, "tokens_evaluated", 0)},
++        });
++        return res;
+     };
+ 
+     this->post_chat_completions_tok = [this](const server_http_req & req) {
+diff --git a/tools/server/server-context.h b/tools/server/server-context.h
+index eae4478..c836de2 100644
+--- a/tools/server/server-context.h
++++ b/tools/server/server-context.h
+@@ -128,6 +128,7 @@ struct server_routes {
+     server_http_context::handler_t post_completions;
+     server_http_context::handler_t post_completions_oai;
+     server_http_context::handler_t post_chat_completions;
++    server_http_context::handler_t post_prefill;
+     server_http_context::handler_t post_chat_completions_tok;
+     server_http_context::handler_t post_control;
+     server_http_context::handler_t post_responses_oai;
+diff --git a/tools/server/server-prefill.h b/tools/server/server-prefill.h
+new file mode 100644
+index 0000000..c1c007e
+--- /dev/null
++++ b/tools/server/server-prefill.h
+@@ -0,0 +1,129 @@
++#pragma once
++
++// Draft the chat the user is still typing.
++//
++// The cached text has to be a string prefix of the finished prompt, so the
++// slot keeps a real token prefix and the later request only evaluates the
++// tail. The last incomplete word is cut, and U+F8FF is appended inside that
++// message. The rendered template is then truncated at the sentinel, which
++// drops the end-of-turn marker and the assistant header. Those belong to the
++// finished request, not the draft.
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++
++// U+F8FF in UTF-8. Private use, so a normal chat template emits it unchanged.
++inline constexpr const char * LLAMA_PREFILL_END = "\xEF\xA3\xBF";
++
++inline bool llama_prefill_is_space(uint32_t cp) {
++    switch (cp) {
++        case 0x0009:
++        case 0x000A:
++        case 0x000B:
++        case 0x000C:
++        case 0x000D:
++        case 0x0020:
++        case 0x0085:
++        case 0x00A0:
++        case 0x1680:
++        case 0x2028:
++        case 0x2029:
++        case 0x202F:
++        case 0x205F:
++        case 0x3000:
++            return true;
++        default:
++            return cp >= 0x2000 && cp <= 0x200A;
++    }
++}
++
++// Walk one UTF-8 code point backward. `end` is the index just past the code
++// point. Invalid bytes are consumed one at a time so a bad sequence cannot
++// walk off the start of the string.
++inline bool llama_prefill_prev(const std::string & s, size_t end, size_t & start, uint32_t & cp) {
++    if (end == 0 || end > s.size()) {
++        return false;
++    }
++    size_t i = end - 1;
++    while (i > 0 && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) {
++        --i;
++    }
++    const unsigned char b0 = static_cast<unsigned char>(s[i]);
++    const size_t n = end - i;
++    if (b0 < 0x80 && n == 1) {
++        cp = b0;
++    } else if ((b0 & 0xE0) == 0xC0 && n == 2) {
++        cp = (uint32_t(b0 & 0x1F) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3F);
++    } else if ((b0 & 0xF0) == 0xE0 && n == 3) {
++        cp = (uint32_t(b0 & 0x0F) << 12) |
++             (uint32_t(static_cast<unsigned char>(s[i + 1]) & 0x3F) << 6) |
++             (static_cast<unsigned char>(s[i + 2]) & 0x3F);
++    } else if ((b0 & 0xF8) == 0xF0 && n == 4) {
++        cp = (uint32_t(b0 & 0x07) << 18) |
++             (uint32_t(static_cast<unsigned char>(s[i + 1]) & 0x3F) << 12) |
++             (uint32_t(static_cast<unsigned char>(s[i + 2]) & 0x3F) << 6) |
++             (static_cast<unsigned char>(s[i + 3]) & 0x3F);
++    } else {
++        i = end - 1;
++        cp = static_cast<unsigned char>(s[i]);
++    }
++    start = i;
++    return true;
++}
++
++// "two words  " -> "two". A single unfinished word -> "".
++inline std::string llama_prefill_before_last_word(std::string text) {
++    auto trim_end = [](std::string & s) {
++        size_t end = s.size();
++        size_t start = 0;
++        uint32_t cp = 0;
++        while (llama_prefill_prev(s, end, start, cp) && llama_prefill_is_space(cp)) {
++            end = start;
++        }
++        s.resize(end);
++    };
++    trim_end(text);
++    size_t end = text.size();
++    size_t start = 0;
++    uint32_t cp = 0;
++    bool found = false;
++    while (llama_prefill_prev(text, end, start, cp)) {
++        if (llama_prefill_is_space(cp)) {
++            found = true;
++            break;
++        }
++        end = start;
++    }
++    if (!found) {
++        return "";
++    }
++    text.resize(start);
++    trim_end(text);
++    return text;
++}
++
++#ifdef LLAMA_PREFILL_TEST
++#include <cstdio>
++#include <cstdlib>
++int main() {
++    if (std::string(LLAMA_PREFILL_END) != "\xEF\xA3\xBF") {
++        std::fputs("sentinel is not U+F8FF\n", stderr);
++        return 1;
++    }
++    auto check = [](const char * in, const char * want) {
++        const std::string got = llama_prefill_before_last_word(in);
++        if (got != want) {
++            std::fprintf(stderr, "before_last_word(%s) = [%s], want [%s]\n", in, got.c_str(), want);
++            std::exit(1);
++        }
++    };
++    check("", "");
++    check("Summ", "");
++    check("Summarize this.\n\nWhat is", "Summarize this.\n\nWhat");
++    check("two words  ", "two");
++    check("zażółć gęślą", "zażółć");
++    std::puts("prefill ok");
++    return 0;
++}
++#endif
+diff --git a/tools/server/server-prompt-logits.h b/tools/server/server-prompt-logits.h
+new file mode 100644
+index 0000000..41bbe53
+--- /dev/null
++++ b/tools/server/server-prompt-logits.h
+@@ -0,0 +1,89 @@
++#pragma once
++
++#include <cstdint>
++#include <cstdlib>
++
++// Logits after the last token of a prompt. An identical later prompt samples
++// from this row instead of running that token again. A masked row (saved_k > 0)
++// only covers a sampler that needs no more than those rows. saved_k < 0 is the
++// whole vocabulary. LLAMA_PROMPT_LOGITS=0 keeps the one-token rewind.
++
++inline bool llama_prompt_logits_on_env(const char * env) {
++    return !(env && env[0] == '0');
++}
++
++inline bool llama_prompt_logits_on() {
++    return llama_prompt_logits_on_env(std::getenv("LLAMA_PROMPT_LOGITS"));
++}
++
++// n_past is how much of this prompt is already in the cache.
++inline bool llama_prompt_logits_match(int32_t n_past, int32_t n_prompt, int32_t n_saved) {
++    return n_past > 0 && n_saved > 0 && n_past == n_prompt && n_saved == n_prompt;
++}
++
++// need_k == 0 means the sampler reads the whole row (penalties, grammar, bias).
++inline bool llama_prompt_logits_cover(int32_t saved_k, int32_t need_k) {
++    if (saved_k < 0) {
++        return true;
++    }
++    return need_k > 0 && saved_k >= need_k;
++}
++
++inline uint64_t llama_prompt_logits_fnv_init() {
++    return 14695981039346656037ull;
++}
++
++inline uint64_t llama_prompt_logits_mix(uint64_t h, int32_t token) {
++    h ^= (uint32_t) token;
++    h *= 1099511628211ull;
++    return h;
++}
++
++inline uint64_t llama_prompt_logits_fnv_finish(uint64_t h) {
++    return h == 0 ? 1 : h;
++}
++
++inline uint64_t llama_prompt_logits_fnv(const int32_t * tokens, int32_t n) {
++    uint64_t h = llama_prompt_logits_fnv_init();
++    for (int32_t i = 0; i < n; ++i) {
++        h = llama_prompt_logits_mix(h, tokens[i]);
++    }
++    return llama_prompt_logits_fnv_finish(h);
++}
++
++#if defined(LLAMA_PROMPT_LOGITS_TEST)
++#include <cstdio>
++
++int main() {
++    if (!llama_prompt_logits_match(4, 4, 4)) {
++        return 1;
++    }
++    if (llama_prompt_logits_match(3, 4, 4) || llama_prompt_logits_match(4, 4, 0) || llama_prompt_logits_match(0, 0, 0)) {
++        return 1;
++    }
++    if (!llama_prompt_logits_cover(-1, 0) || !llama_prompt_logits_cover(-1, 40)) {
++        return 1;
++    }
++    if (!llama_prompt_logits_cover(40, 40) || !llama_prompt_logits_cover(40, 1)) {
++        return 1;
++    }
++    if (llama_prompt_logits_cover(40, 41) || llama_prompt_logits_cover(40, 0) || llama_prompt_logits_cover(0, 40)) {
++        return 1;
++    }
++    if (!llama_prompt_logits_on_env(nullptr) || !llama_prompt_logits_on_env("") || !llama_prompt_logits_on_env("1")) {
++        return 1;
++    }
++    if (llama_prompt_logits_on_env("0") || llama_prompt_logits_on_env("0ff")) {
++        return 1;
++    }
++    const int32_t a[] = { 1, 2, 3 };
++    const int32_t b[] = { 1, 2, 4 };
++    const int32_t c[] = { 3, 2, 1 };
++    const uint64_t ha = llama_prompt_logits_fnv(a, 3);
++    if (ha == 0 || ha != llama_prompt_logits_fnv(a, 3) || ha == llama_prompt_logits_fnv(b, 3) || ha == llama_prompt_logits_fnv(c, 3)) {
++        return 1;
++    }
++    std::printf("prompt logits ok\n");
++    return 0;
++}
++#endif
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+index c564482..750f300 100644
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -83,6 +83,9 @@ void server_queue::defer(server_task && task) {
+     condition_tasks.notify_one();
+ }
+ 
++bool server_queue::has_deferred_task() {
++    std::unique_lock<std::mutex> lock(mutex_tasks);
++    return !queue_tasks_deferred.empty();
+ }
+ 
+ int server_queue::get_new_id() {
+diff --git a/tools/server/server-queue.h b/tools/server/server-queue.h
+index 91faf01..e2b6343 100644
+--- a/tools/server/server-queue.h
++++ b/tools/server/server-queue.h
+@@ -60,6 +60,9 @@ public:
+     // Add a new task, but defer until one slot is available
+     void defer(server_task && task);
+ 
++    // True when a task is waiting for a slot. A draft prefill uses this to
++    // stay behind work that was already deferred.
++    bool has_deferred_task();
+ 
+     // Get the next id for creating a new task
+     int get_new_id();
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index cbf06ee..595a635 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -963,6 +963,12 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+                     server_tokens(toks, false),
+                     std::move(ckpts),
+                     lora_new,
++                    -1,
++                    -1,
++                    std::move(entry->logits),
++                    entry->logits_n,
++                    entry->logits_k,
++                    entry->logits_hash,
+                 };
+ 
+                 SRV_DBG("slot %d: prompt disk cache restore, %zu tokens, f_keep = %.3f, took %.2f ms\n",
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index 224f867..020d045 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -38,11 +38,22 @@ struct server_prompt {
+     int32_t n_system = -1;
+     int32_t last_user_pos = -1;
+ 
++    // Logits after the last of these tokens. Empty when the row was not saved.
++    // logits_k < 0 is the whole vocabulary; a positive k is a top-k row.
++    std::vector<float> logits;
++    int32_t  logits_n    = 0;
++    int32_t  logits_k    = 0;
++    uint64_t logits_hash = 0;
++
+     void clear() {
+         tokens.clear();
+         checkpoints.clear();
+         n_system = -1;
+         last_user_pos = -1;
++        logits.clear();
++        logits_n    = 0;
++        logits_k    = 0;
++        logits_hash = 0;
+     }
+ 
+     int n_tokens() const {
+@@ -56,6 +67,10 @@ struct server_prompt {
+             lora,
+             n_system,
+             last_user_pos,
++            logits,
++            logits_n,
++            logits_k,
++            logits_hash,
+         };
+     }
+ 
+@@ -92,6 +107,7 @@ struct server_prompt_cache_state {
+             res += ckpt->size();
+         }
+ 
++        res += prompt.logits.size() * sizeof(float);
+ 
+         return res;
+     }
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 16a3195..1ab4b91 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -85,6 +85,7 @@ struct task_params {
+     bool stream          = false;
+     bool include_usage   = false;
+     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
++    bool prefill_only    = false; // evaluate the prompt and keep it, do not sample
+     bool return_tokens   = false;
+     bool return_progress = false;
+ 
+diff --git a/tools/server/server-warm-disk.h b/tools/server/server-warm-disk.h
+index 416f6dd..26c6160 100644
+--- a/tools/server/server-warm-disk.h
++++ b/tools/server/server-warm-disk.h
+@@ -46,6 +46,13 @@ struct llama_warm_entry {
+     std::vector<uint8_t> drft;
+     std::vector<llama_warm_ckpt> ckpts;
+ 
++    // Logits after the last token. Absent on files written before this trailer.
++    // logits_k < 0 is the whole vocabulary.
++    std::vector<float> logits;
++    int32_t  logits_n    = 0;
++    int32_t  logits_k    = 0;
++    uint64_t logits_hash = 0;
++
+     // Seconds per token of the prefill that wrote this state. 0 when that
+     // prefill was not timed, and the ranking then uses the latest one.
+     double prefill_s = 0;
+@@ -203,6 +210,7 @@ public:
+     static constexpr uint64_t k_version = 2;
+     static constexpr uint32_t k_max_tokens = 1u << 20;
+     static constexpr uint32_t k_max_ckpts  = 4096;
++    static constexpr uint32_t k_max_logits = 1u << 22;
+ 
+     llama_warm_disk(std::filesystem::path dir, uint64_t model_id, uint64_t budget = k_budget)
+         : dir_(std::move(dir)), model_id_(model_id), budget_(budget) {
+@@ -426,6 +434,8 @@ public:
+             // after the last token. ZRAT is the seconds per token of the
+             // prefill that wrote the state. Either may be absent.
+             if (!read_trailer(in, &entry, nullptr)) {
++                return std::nullopt;
++            }
+             return entry;
+         } catch (const std::exception &) {
+             return std::nullopt;
+@@ -772,6 +782,15 @@ private:
+                     out.write((const char *) c.spec.data(), (std::streamsize) c.spec.size());
+                 }
+             }
++            if (entry.logits_hash != 0 && entry.logits_n == (int32_t) entry.tokens.size() &&
++                    !entry.logits.empty() && entry.logits.size() <= k_max_logits) {
++                out.write("ZLOG", 4);
++                write_i32(out, entry.logits_n);
++                write_i32(out, entry.logits_k);
++                write_u64(out, entry.logits_hash);
++                write_u32(out, (uint32_t) entry.logits.size());
++                out.write((const char *) entry.logits.data(), (std::streamsize) (entry.logits.size() * sizeof(float)));
++            }
+             if (entry.prefill_s > 0.0 && entry.prefill_s == entry.prefill_s && entry.prefill_s < 1.0e6) {
+                 out.write("ZRAT", 4);
+                 uint64_t bits = 0;
+@@ -1051,6 +1070,8 @@ int main() {
+             return warm_fail("checkpoint");
+         }
+         if (!got->logits.empty() || got->logits_hash != 0 || got->prefill_s != 0.0) {
++            return warm_fail("logits absent");
++        }
+         const int32_t shortq[] = { 1 };
+         llama_warm_entry long_ent = ent;
+         long_ent.tokens = { 1, 2, 3, 4, 5, 6, 7, 8 };
+@@ -1144,11 +1165,30 @@ int main() {
+         }
+     }
+ 
++    {
++        std::filesystem::remove_all(dir);
++        llama_warm_disk disk(dir, 42, 100000);
++        llama_warm_entry row;
++        row.tokens = { 1, 2, 3, 4 };
++        row.main   = { 9 };
++        row.logits = { 0.25f, -1.5f, 3.0f };
++        row.logits_n = 4;
++        row.logits_k = -1;
++        row.logits_hash = 0x1234;
+         row.prefill_s = 0.012;
++        disk.store(row);
++        disk.flush();
++        const int32_t q[] = { 1, 2, 3, 4 };
++        const auto pick = disk.better(q, 4, -1.0f, -1.0f);
++        const auto got = pick ? disk.read(pick->path) : std::nullopt;
+         if (!got || got->main != row.main || got->logits != row.logits || got->logits_n != 4 || got->logits_k != -1 || got->logits_hash != 0x1234 || got->prefill_s != 0.012) {
++            return warm_fail("logits trailer");
++        }
+         if (!pick || pick->prefill_s != 0.012) {
+             return warm_fail("prefill rate indexed");
+         }
++    }
++
+     {
+         std::filesystem::remove_all(dir);
+         llama_warm_disk disk(dir, 42, 100000);
+diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+index 4557407..fe2c33b 100644
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -210,6 +210,8 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
+     ctx_http.post("/v1/completions",           ex_wrapper(routes.post_completions_oai));
+     ctx_http.post("/chat/completions",         ex_wrapper(routes.post_chat_completions));
+     ctx_http.post("/v1/chat/completions",      ex_wrapper(routes.post_chat_completions));
++    ctx_http.post("/prefill",                  ex_wrapper(routes.post_prefill));
++    ctx_http.post("/v1/prefill",               ex_wrapper(routes.post_prefill));
+     ctx_http.post("/v1/chat/completions/control", ex_wrapper(routes.post_control));
+     ctx_http.post("/v1/responses",             ex_wrapper(routes.post_responses_oai));
+     ctx_http.post("/responses",                ex_wrapper(routes.post_responses_oai));
+@@ -618,6 +620,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
+     routes.post_completions            = models_routes->proxy_post;
+     routes.post_completions_oai        = models_routes->proxy_post;
+     routes.post_chat_completions       = models_routes->proxy_post;
++    routes.post_prefill                = models_routes->proxy_post;
+     routes.post_control                = models_routes->proxy_post;
+     routes.post_responses_oai          = models_routes->proxy_post;
+     routes.post_transcriptions_oai     = models_routes->proxy_post;

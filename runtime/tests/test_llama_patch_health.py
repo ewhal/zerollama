@@ -190,7 +190,7 @@ def test_find_duplicate_patch_prefixes():
     }
 
 
-def test_llama_patch_health_warns_duplicate_prefixes(tmp_path: Path, monkeypatch):
+def test_llama_patch_health_fails_duplicate_prefixes(tmp_path: Path, monkeypatch):
     monkeypatch.delenv("LLAMA_SERVER_BIN", raising=False)
     repo = tmp_path / "zerollama"
     (repo / "llama" / "patches").mkdir(parents=True)
@@ -200,5 +200,7 @@ def test_llama_patch_health_warns_duplicate_prefixes(tmp_path: Path, monkeypatch
         "FETCH_HEAD=abc\nFETCH_REF=abc123\nBUILD_NUMBER=1\n", encoding="utf-8"
     )
     report = llama_patch_health(repo)
+    assert report["status"] == "fail"
     assert "0001" in report["duplicate_patch_prefixes"]
-    assert any("duplicate numeric prefixes" in w for w in report["warnings"])
+    assert any("duplicate numeric prefixes" in i for i in report["issues"])
+    assert not any("duplicate numeric prefixes" in w for w in report["warnings"])

@@ -1,0 +1,860 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zerollama <dev@zerollama.local>
+Date: Fri, 1 Jan 2027 20:40:02 +1000
+Subject: [PATCH] server: Bee reasoning loop guard and DI7 prefill join cadence
+
+Topic-squashed from b13665 quilt commits: 0062, 0125
+---
+ common/arg.cpp                     |  88 ++++++++++
+ common/common.h                    |  18 ++
+ common/sampling.cpp                |  10 +-
+ common/sampling.h                  |   3 +
+ tools/server/CMakeLists.txt        |   2 +
+ tools/server/server-context.cpp    |  65 +++++++-
+ tools/server/server-loop-guard.cpp | 253 +++++++++++++++++++++++++++++
+ tools/server/server-loop-guard.h   |  47 ++++++
+ tools/server/server-schema.cpp     |  40 +++++
+ tools/server/server-task.cpp       |  30 ++++
+ tools/server/server-task.h         |   6 +
+ 11 files changed, 559 insertions(+), 3 deletions(-)
+ create mode 100644 tools/server/server-loop-guard.cpp
+ create mode 100644 tools/server/server-loop-guard.h
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 338ef00..5c515ca 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1348,6 +1348,37 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
+             exit(0);
+         }
+         params.lr.init();
++
++        {
++            const auto & g = params.reasoning_loop_guard;
++            if (g.min_reasoning_tokens < 0) {
++                throw std::invalid_argument("reasoning-loop-min-tokens must be >= 0");
++            }
++            if (g.window_tokens <= 0) {
++                throw std::invalid_argument("reasoning-loop-window must be > 0");
++            }
++            if (g.max_period <= 0) {
++                throw std::invalid_argument("reasoning-loop-max-period must be > 0");
++            }
++            if (g.min_repeated_coverage <= 0) {
++                throw std::invalid_argument("reasoning-loop-min-coverage must be > 0");
++            }
++            if (g.check_interval <= 0) {
++                throw std::invalid_argument("reasoning-loop-check-interval must be > 0");
++            }
++            if (g.interventions_max < 0) {
++                throw std::invalid_argument("reasoning-loop-interventions must be >= 0");
++            }
++            if (g.window_tokens < g.min_repeated_coverage) {
++                throw std::invalid_argument("reasoning-loop-window must be >= reasoning-loop-min-coverage");
++            }
++            if (g.max_period > g.window_tokens / 3) {
++                throw std::invalid_argument("reasoning-loop-max-period must be <= reasoning-loop-window / 3");
++            }
++            if (g.min_reasoning_tokens < g.min_repeated_coverage) {
++                throw std::invalid_argument("reasoning-loop-min-tokens must be >= reasoning-loop-min-coverage");
++            }
++        }
+     } catch (const std::invalid_argument & ex) {
+         fprintf(stderr, "%s\n", ex.what());
+         ctx_arg.params = params_org;
+@@ -4029,6 +4060,63 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.sampling.reasoning_budget_message = value;
+         }
+     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_MESSAGE"));
++    add_opt(common_arg(
++        {"--reasoning-loop-guard"}, "MODE",
++        "reasoning loop guard mode: off, force-close, or stop (default: off)",
++        [](common_params & params, const std::string & value) {
++            if (value == "off") {
++                params.reasoning_loop_guard.mode = COMMON_REASONING_LOOP_GUARD_OFF;
++            } else if (value == "force-close") {
++                params.reasoning_loop_guard.mode = COMMON_REASONING_LOOP_GUARD_FORCE_CLOSE;
++            } else if (value == "stop") {
++                params.reasoning_loop_guard.mode = COMMON_REASONING_LOOP_GUARD_STOP;
++            } else {
++                throw std::invalid_argument("invalid reasoning-loop-guard, expected one of: off, force-close, stop");
++            }
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_REASONING_LOOP_GUARD"));
++    add_opt(common_arg(
++        {"--reasoning-loop-min-tokens"}, "N",
++        string_format("minimum hidden reasoning tokens before loop checks (default: %d)", params.reasoning_loop_guard.min_reasoning_tokens),
++        [](common_params & params, int value) {
++            params.reasoning_loop_guard.min_reasoning_tokens = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_REASONING_LOOP_MIN_TOKENS"));
++    add_opt(common_arg(
++        {"--reasoning-loop-window"}, "N",
++        string_format("token tail window for reasoning loop checks (default: %d)", params.reasoning_loop_guard.window_tokens),
++        [](common_params & params, int value) {
++            params.reasoning_loop_guard.window_tokens = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_REASONING_LOOP_WINDOW"));
++    add_opt(common_arg(
++        {"--reasoning-loop-max-period"}, "N",
++        string_format("maximum periodic loop length to check (default: %d)", params.reasoning_loop_guard.max_period),
++        [](common_params & params, int value) {
++            params.reasoning_loop_guard.max_period = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_REASONING_LOOP_MAX_PERIOD"));
++    add_opt(common_arg(
++        {"--reasoning-loop-min-coverage"}, "N",
++        string_format("minimum repeated token coverage before loop trigger (default: %d)", params.reasoning_loop_guard.min_repeated_coverage),
++        [](common_params & params, int value) {
++            params.reasoning_loop_guard.min_repeated_coverage = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_REASONING_LOOP_MIN_COVERAGE"));
++    add_opt(common_arg(
++        {"--reasoning-loop-check-interval"}, "N",
++        string_format("accepted-token interval between loop checks (default: %d)", params.reasoning_loop_guard.check_interval),
++        [](common_params & params, int value) {
++            params.reasoning_loop_guard.check_interval = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_REASONING_LOOP_CHECK_INTERVAL"));
++    add_opt(common_arg(
++        {"--reasoning-loop-interventions"}, "N",
++        string_format("maximum force-close interventions before stop (default: %d)", params.reasoning_loop_guard.interventions_max),
++        [](common_params & params, int value) {
++            params.reasoning_loop_guard.interventions_max = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_REASONING_LOOP_INTERVENTIONS"));
+     add_opt(common_arg(
+         {"--reasoning-preserve"},
+         {"--no-reasoning-preserve"},
+diff --git a/common/common.h b/common/common.h
+index 652bbe0..20c7607 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -306,6 +306,7 @@ struct common_params_sampling {
+     std::vector<llama_token>  reasoning_budget_forced;         // forced sequence (message + first end tag)
+     std::string               reasoning_budget_message;        // message injected before end tag when budget exhausted
+     bool                      reasoning_control = false;       // create the budget sampler on demand so reasoning can be ended at runtime
++    bool                      reasoning_budget_tracking = false; // create budget sampler even with unlimited budget (loop-guard region tracking)
+ 
+     bool backend_sampling = false;
+ 
+@@ -471,6 +472,22 @@ struct common_params_diffusion {
+     bool    add_gumbel_noise = false; // add gumbel noise to the logits if temp > 0.0
+ };
+ 
++// reasoning loop guard (BeeLlama-inspired; docs/llama-fork-watchlist.md Lab B0)
++enum common_reasoning_loop_guard_mode {
++    COMMON_REASONING_LOOP_GUARD_OFF,
++    COMMON_REASONING_LOOP_GUARD_FORCE_CLOSE,
++    COMMON_REASONING_LOOP_GUARD_STOP,
++};
++
++struct common_reasoning_loop_guard_params {
++    // default off — operators opt in via --reasoning-loop-guard
++    common_reasoning_loop_guard_mode mode = COMMON_REASONING_LOOP_GUARD_OFF;
++    int32_t min_reasoning_tokens = 1024;
++    int32_t window_tokens = 2048;
++    int32_t max_period = 512;
++    int32_t min_repeated_coverage = 768;
++    int32_t check_interval = 32;
++    int32_t interventions_max = 1;
+ };
+ 
+ // reasoning API response format (not to be confused as chat template's reasoning format)
+@@ -742,6 +759,7 @@ struct common_params {
+     bool force_pure_content_parser = false;
+     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+     int enable_reasoning = -1; // -1 = auto, 0 = disable, 1 = enable
++    common_reasoning_loop_guard_params reasoning_loop_guard;
+     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
+     bool chat_input_special = true; // if false, special tokens in user input are tokenized as plain text
+     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 58ef678..5c8348b 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -329,8 +329,8 @@ struct common_sampler * common_sampler_init(
+         }
+     }
+ 
+-    // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar is active, which needs rbudget for thinking-block suppression)
+-    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
++    // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar / control / tracking needs region state)
++    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control || params.reasoning_budget_tracking)) {
+         rbudget = common_reasoning_budget_init(
+             vocab,
+             {params.reasoning_budget_start},
+@@ -933,6 +933,12 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl) {
+     return common_reasoning_budget_force(gsmpl->rbudget);
+ }
+ 
++common_reasoning_budget_state common_sampler_reasoning_budget_get_state(const struct common_sampler * gsmpl) {
++    if (!gsmpl || !gsmpl->rbudget) {
++        return REASONING_BUDGET_IDLE;
++    }
++
++    return common_reasoning_budget_get_state(gsmpl->rbudget);
+ }
+ 
+ // helpers
+diff --git a/common/sampling.h b/common/sampling.h
+index 45c31d4..9f7d2c7 100644
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -3,6 +3,7 @@
+ #include "llama.h"
+ 
+ #include "common.h"
++#include "reasoning-budget.h"
+ 
+ #include <string>
+ #include <vector>
+@@ -99,6 +100,8 @@ uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
+ // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
+ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
+ 
++// query reasoning-budget state (IDLE if no budget sampler)
++enum common_reasoning_budget_state common_sampler_reasoning_budget_get_state(const struct common_sampler * gsmpl);
+ 
+ // helpers
+ 
+diff --git a/tools/server/CMakeLists.txt b/tools/server/CMakeLists.txt
+index 35be9b6..75a74f8 100644
+--- a/tools/server/CMakeLists.txt
++++ b/tools/server/CMakeLists.txt
+@@ -31,6 +31,8 @@ add_library(${TARGET} STATIC
+     server-schema.h
+     server-slot-sched.cpp
+     server-slot-sched.h
++    server-loop-guard.cpp
++    server-loop-guard.h
+     server-laya.cpp
+     server-laya.h
+ )
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 5473e80..21d1640 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -17,6 +17,7 @@
+ #include "server-settle.h"
+ #include "server-prompt-logits.h"
+ #include "server-stream.h"
++#include "server-loop-guard.h"
+ #include "server-adaptive-dm.h"
+ #include "server-laya.h"
+ 
+@@ -462,8 +463,8 @@ struct server_slot {
+     bool truncated      = false;
+ 
+     stop_type stop;
+-
+     std::string stopping_word;
++    std::string stop_detail;
+ 
+     // state
+     slot_state state = SLOT_STATE_IDLE;
+@@ -732,6 +733,13 @@ struct server_slot {
+ 
+     server_slot_stats stats;
+ 
++    // Reasoning loop guard (opt-in via --reasoning-loop-guard / request JSON)
++    server_loop_guard loop_guard;
++    int32_t loop_guard_interventions = 0;
++    bool loop_guard_triggered = false;
++    std::string loop_guard_action;
++    std::string loop_guard_reason;
++
+     // Bee B1 adaptive draft-max (profit controller). Retained per slot across compatible requests.
+     server_adaptive_dm_state adaptive_dm;
+     int64_t adaptive_cycle_start_us = 0;
+@@ -757,6 +765,7 @@ struct server_slot {
+         truncated      = false;
+         stop           = STOP_TYPE_NONE;
+         stopping_word  = "";
++        stop_detail    = "";
+         n_sent_text    = 0;
+ 
+         id_slot_donor  = -1;
+@@ -782,6 +791,11 @@ struct server_slot {
+         // note: callback_on_reset() must have run before this, see release()
+         stats = {};
+ 
++        loop_guard.reset();
++        loop_guard_interventions = 0;
++        loop_guard_triggered = false;
++        loop_guard_action.clear();
++        loop_guard_reason.clear();
+ 
+         n_predict_max = -1;
+ 
+@@ -1566,6 +1580,13 @@ private:
+     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
+     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
+ 
++    // DI7 (DeepInfer-inspired cadence, single-node): defer launching new completion
++    // prompts onto free slots while any slot is GENERATING, until decode-step windows open.
++    // Env: ZEROLLAMA_PREFILL_ATTEMPT_INTERVAL (default 1 = off),
++    //      ZEROLLAMA_PREFILL_ANY_ATTEMPT_INTERVAL (default 1 = unset; set >1 for starve).
++    int prefill_attempt_interval = 1;
++    int prefill_any_attempt_interval = 1;
++    uint64_t n_decode_at_last_prefill_launch = 0;
+ 
+     int n_empty_consecutive = 0;
+ 
+@@ -2196,6 +2217,23 @@ private:
+             }
+         }
+ 
++        {
++            // DI7 — opt-in join cadence while decode-hot (not DeepInfer DP ALL/ANY).
++            // attempt<=1 → off. If attempt>1 and ANY env unset → starve = 2*attempt.
++            // Explicit ANY=1 → periodic windows only (no starve). ANY>1 → that starve gap.
++            const char * a = getenv("ZEROLLAMA_PREFILL_ATTEMPT_INTERVAL");
++            const char * b = getenv("ZEROLLAMA_PREFILL_ANY_ATTEMPT_INTERVAL");
++            if (a && *a) {
++                prefill_attempt_interval = std::max(1, atoi(a));
++            }
++            if (b && *b) {
++                prefill_any_attempt_interval = std::max(1, atoi(b));
++            } else if (prefill_attempt_interval > 1) {
++                prefill_any_attempt_interval = prefill_attempt_interval * 2;
++            }
++            if (prefill_attempt_interval > 1) {
++                SRV_WRN("DI7 prefill join cadence: attempt=%d starve=%d (metrics.n_decode clock)\n",
++                        prefill_attempt_interval, prefill_any_attempt_interval);
+             }
+         }
+ 
+@@ -2923,6 +2961,12 @@ private:
+             slot.smpl.reset();
+         }
+ 
++        slot.loop_guard.configure(task.params.reasoning_loop_guard);
++        slot.loop_guard_interventions = 0;
++        slot.loop_guard_triggered = false;
++        slot.loop_guard_action.clear();
++        slot.loop_guard_reason.clear();
++
+         {
+             const bool task_uses_dflash = std::find(
+                     task.params.speculative.types.begin(),
+@@ -3316,8 +3360,12 @@ private:
+         }
+         res->has_new_line          = slot.has_new_line;
+         res->stopping_word         = slot.stopping_word;
++        res->stop_detail           = slot.stop_detail;
+         res->stop                  = slot.stop;
+         res->post_sampling_probs   = slot.task->params.post_sampling_probs;
++        res->loop_guard_triggered  = slot.loop_guard_triggered;
++        res->loop_guard_action     = slot.loop_guard_action;
++        res->loop_guard_reason     = slot.loop_guard_reason;
+ 
+         res->verbose           = slot.task->params.verbose;
+         res->stream            = slot.task->params.stream;
+@@ -4032,6 +4080,8 @@ private:
+ 
+                     const int id_task = task.id;
+                     const bool draft = task.params.prefill_only;
++                    const bool is_gen_task =
++                        task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL;
+ 
+                     // A draft stays behind work that is already waiting for a slot.
+                     if (draft && queue_tasks.has_deferred_task()) {
+@@ -4066,6 +4116,16 @@ private:
+                     }
+ 
+                     std::vector<server_slot *> child_slots;
++
++                    // DI7: free slot exists but decode is hot — wait for attempt/any decode window.
++                    // Embedding/rerank skip: they are not generative decode contention.
++                    if (is_gen_task && !may_launch_new_prefill()) {
++                        SRV_DBG("DI7 cadence defer prefill launch, id_task = %d, n_decode = %" PRIu64 "\n",
++                                id_task, metrics.n_decode);
++                        queue_tasks.defer(std::move(task));
++                        break;
++                    }
++
+                     if (task.is_parent()) {
+                         // try getting free slots for all child tasks
+                         size_t n_child_tasks = task.child_tasks.size();
+@@ -4090,10 +4150,13 @@ private:
+                             break; // drop the task
+                         }
+                         if (is_gen_task && !draft) {
++                            note_prefill_launched();
++                        }
+                     } else if (!launch_slot_with_task(*slot, std::move(task))) {
+                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
+                         break; // drop the task
+                     } else if (is_gen_task && !draft) {
++                        note_prefill_launched();
+                     }
+ 
+                     if (donor.id_slot != -1) {
+diff --git a/tools/server/server-loop-guard.cpp b/tools/server/server-loop-guard.cpp
+new file mode 100644
+index 0000000..0fcf10f
+--- /dev/null
++++ b/tools/server/server-loop-guard.cpp
+@@ -0,0 +1,253 @@
++#include "server-loop-guard.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <functional>
++#include <unordered_map>
++#include <utility>
++
++server_loop_guard::server_loop_guard(common_reasoning_loop_guard_params params)
++    : params(params) {
++}
++
++void server_loop_guard::configure(common_reasoning_loop_guard_params params) {
++    this->params = params;
++    reset();
++}
++
++void server_loop_guard::reset() {
++    reasoning_tail.clear();
++    visible_tail.clear();
++    reasoning_seen = 0;
++    visible_seen = 0;
++}
++
++std::vector<llama_token> & server_loop_guard::tail(server_loop_guard_region region) {
++    return region == SERVER_LOOP_REGION_REASONING ? reasoning_tail : visible_tail;
++}
++
++const std::vector<llama_token> & server_loop_guard::tail(server_loop_guard_region region) const {
++    return region == SERVER_LOOP_REGION_REASONING ? reasoning_tail : visible_tail;
++}
++
++void server_loop_guard::accept(llama_token token, server_loop_guard_region region) {
++    auto & tokens = tail(region);
++    tokens.push_back(token);
++    if ((int32_t) tokens.size() > params.window_tokens) {
++        tokens.erase(tokens.begin(), tokens.begin() + ((int32_t) tokens.size() - params.window_tokens));
++    }
++
++    if (region == SERVER_LOOP_REGION_REASONING) {
++        reasoning_seen++;
++    } else {
++        visible_seen++;
++    }
++}
++
++int32_t server_loop_guard::seen(server_loop_guard_region region) const {
++    return region == SERVER_LOOP_REGION_REASONING ? reasoning_seen : visible_seen;
++}
++
++bool server_loop_guard::should_check(server_loop_guard_region region, bool token_is_eog, bool forcing_reasoning_end) const {
++    if (params.mode == COMMON_REASONING_LOOP_GUARD_OFF || token_is_eog || forcing_reasoning_end) {
++        return false;
++    }
++    const int32_t n_seen = seen(region);
++    if (region == SERVER_LOOP_REGION_REASONING && n_seen < params.min_reasoning_tokens) {
++        return false;
++    }
++    return n_seen > 0 && n_seen % params.check_interval == 0;
++}
++
++server_loop_guard_result server_loop_guard::check(server_loop_guard_region region) const {
++    if (params.mode == COMMON_REASONING_LOOP_GUARD_OFF) {
++        return {};
++    }
++    if (region == SERVER_LOOP_REGION_REASONING && reasoning_seen < params.min_reasoning_tokens) {
++        return {};
++    }
++
++    const auto & tokens = tail(region);
++    auto periodic = check_periodic_tail(tokens);
++    if (periodic.triggered) {
++        return periodic;
++    }
++
++    if (region == SERVER_LOOP_REGION_REASONING) {
++        auto ngram = check_ngram_dominance(tokens);
++        if (ngram.triggered) {
++            return ngram;
++        }
++    }
++
++    return check_low_entropy(tokens);
++}
++
++server_loop_guard_result server_loop_guard::check_periodic_tail(const std::vector<llama_token> & tokens) const {
++    server_loop_guard_result best;
++    const int32_t n = (int32_t) tokens.size();
++    const int32_t max_period = std::min(params.max_period, n / 3);
++
++    for (int32_t p = 1; p <= max_period; ++p) {
++        const int32_t coverage = n - p;
++        if (coverage < params.min_repeated_coverage) {
++            continue;
++        }
++
++        const float threshold = p <= 8 ? 0.995f : (p <= 64 ? 0.990f : 0.980f);
++        const int32_t max_mismatches = (int32_t) std::floor((1.0f - threshold) * coverage);
++        int32_t mismatches = 0;
++        int32_t matches = 0;
++
++        for (int32_t i = p; i < n; ++i) {
++            if (tokens[i] == tokens[i - p]) {
++                matches++;
++            } else if (++mismatches > max_mismatches) {
++                break;
++            }
++        }
++
++        if (mismatches <= max_mismatches) {
++            const float score = (float) matches / (float) coverage;
++            return server_loop_guard_result {
++                true,
++                "periodic_tail",
++                p,
++                coverage,
++                score,
++            };
++        }
++
++        const float score = (float) matches / (float) coverage;
++        if (score > best.score) {
++            best = server_loop_guard_result {
++                false,
++                "periodic_tail",
++                p,
++                coverage,
++                score,
++            };
++        }
++    }
++
++    return {};
++}
++
++static uint64_t server_loop_guard_hash_ngram(const std::vector<llama_token> & tokens, int start, int ngram) {
++    uint64_t hash = 1469598103934665603ULL;
++    for (int i = 0; i < ngram; ++i) {
++        hash ^= (uint64_t) (uint32_t) tokens[start + i] + 0x9e3779b97f4a7c15ULL;
++        hash *= 1099511628211ULL;
++    }
++    return hash;
++}
++
++static bool server_loop_guard_equal_ngram(const std::vector<llama_token> & tokens, int a, int b, int ngram) {
++    for (int i = 0; i < ngram; ++i) {
++        if (tokens[a + i] != tokens[b + i]) {
++            return false;
++        }
++    }
++    return true;
++}
++
++server_loop_guard_result server_loop_guard::check_ngram_dominance(const std::vector<llama_token> & tokens) const {
++    const int32_t n = (int32_t) tokens.size();
++    if (n < params.min_repeated_coverage) {
++        return {};
++    }
++
++    const int ngrams[] = {8, 16, 32};
++    for (int ngram : ngrams) {
++        if (n < ngram * 2) {
++            continue;
++        }
++
++        std::unordered_map<uint64_t, std::vector<int>> starts_by_hash;
++        std::vector<std::pair<int, int>> intervals;
++
++        for (int start = 0; start + ngram <= n; ++start) {
++            const uint64_t hash = server_loop_guard_hash_ngram(tokens, start, ngram);
++            auto & starts = starts_by_hash[hash];
++            for (int previous : starts) {
++                if (server_loop_guard_equal_ngram(tokens, previous, start, ngram)) {
++                    intervals.emplace_back(previous, previous + ngram);
++                    intervals.emplace_back(start, start + ngram);
++                    break;
++                }
++            }
++            starts.push_back(start);
++        }
++
++        if (intervals.empty()) {
++            continue;
++        }
++
++        std::sort(intervals.begin(), intervals.end());
++        int coverage = 0;
++        int cur_begin = intervals[0].first;
++        int cur_end = intervals[0].second;
++        for (size_t i = 1; i < intervals.size(); ++i) {
++            if (intervals[i].first <= cur_end) {
++                cur_end = std::max(cur_end, intervals[i].second);
++            } else {
++                coverage += cur_end - cur_begin;
++                cur_begin = intervals[i].first;
++                cur_end = intervals[i].second;
++            }
++        }
++        coverage += cur_end - cur_begin;
++
++        if (coverage >= params.min_repeated_coverage && coverage * 2 >= n) {
++            return server_loop_guard_result {
++                true,
++                "ngram_dominance",
++                ngram,
++                coverage,
++                (float) coverage / (float) n,
++            };
++        }
++    }
++
++    return {};
++}
++
++server_loop_guard_result server_loop_guard::check_low_entropy(const std::vector<llama_token> & tokens) const {
++    const int32_t n_tail = std::min<int32_t>({(int32_t) tokens.size(), params.window_tokens, 1024});
++    if (n_tail < 1024 || n_tail < params.min_repeated_coverage) {
++        return {};
++    }
++
++    std::unordered_map<llama_token, int> counts;
++    counts.reserve((size_t) n_tail);
++    const int32_t start = (int32_t) tokens.size() - n_tail;
++    for (int32_t i = start; i < (int32_t) tokens.size(); ++i) {
++        counts[tokens[i]]++;
++    }
++
++    std::vector<int> sorted_counts;
++    sorted_counts.reserve(counts.size());
++    for (const auto & kv : counts) {
++        sorted_counts.push_back(kv.second);
++    }
++    std::sort(sorted_counts.begin(), sorted_counts.end(), std::greater<int>());
++
++    int top8 = 0;
++    for (int i = 0; i < std::min<int>(8, sorted_counts.size()); ++i) {
++        top8 += sorted_counts[i];
++    }
++
++    const float coverage = (float) top8 / (float) n_tail;
++    if (counts.size() <= 32 && coverage >= 0.95f) {
++        return server_loop_guard_result {
++            true,
++            "low_entropy",
++            0,
++            top8,
++            coverage,
++        };
++    }
++
++    return {};
++}
+diff --git a/tools/server/server-loop-guard.h b/tools/server/server-loop-guard.h
+new file mode 100644
+index 0000000..8ba7d88
+--- /dev/null
++++ b/tools/server/server-loop-guard.h
+@@ -0,0 +1,47 @@
++#pragma once
++
++#include "common.h"
++#include "llama.h"
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++enum server_loop_guard_region {
++    SERVER_LOOP_REGION_REASONING,
++    SERVER_LOOP_REGION_VISIBLE,
++};
++
++struct server_loop_guard_result {
++    bool triggered = false;
++    std::string kind;
++    int32_t period = 0;
++    int32_t coverage = 0;
++    float score = 0.0f;
++};
++
++class server_loop_guard {
++public:
++    explicit server_loop_guard(common_reasoning_loop_guard_params params = {});
++
++    void configure(common_reasoning_loop_guard_params params);
++    void reset();
++    void accept(llama_token token, server_loop_guard_region region);
++    bool should_check(server_loop_guard_region region, bool token_is_eog, bool forcing_reasoning_end) const;
++    server_loop_guard_result check(server_loop_guard_region region) const;
++    int32_t seen(server_loop_guard_region region) const;
++
++private:
++    common_reasoning_loop_guard_params params;
++    std::vector<llama_token> reasoning_tail;
++    std::vector<llama_token> visible_tail;
++    int32_t reasoning_seen = 0;
++    int32_t visible_seen = 0;
++
++    std::vector<llama_token> & tail(server_loop_guard_region region);
++    const std::vector<llama_token> & tail(server_loop_guard_region region) const;
++
++    server_loop_guard_result check_periodic_tail(const std::vector<llama_token> & tokens) const;
++    server_loop_guard_result check_ngram_dominance(const std::vector<llama_token> & tokens) const;
++    server_loop_guard_result check_low_entropy(const std::vector<llama_token> & tokens) const;
++};
+diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
+index e111e98..16eeaac 100644
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -481,6 +481,45 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
+             }
+         }));
+ 
++    add((new field_str("reasoning_loop_guard"))
++        ->set_desc("Reasoning loop guard mode: off, force-close, or stop")
++        ->set_handler([&](field_eval_context & ctx, const json & data) {
++            const auto mode = data.at("reasoning_loop_guard").get<std::string>();
++            if (mode == "off") {
++                ctx.params.reasoning_loop_guard.mode = COMMON_REASONING_LOOP_GUARD_OFF;
++            } else if (mode == "force-close") {
++                ctx.params.reasoning_loop_guard.mode = COMMON_REASONING_LOOP_GUARD_FORCE_CLOSE;
++            } else if (mode == "stop") {
++                ctx.params.reasoning_loop_guard.mode = COMMON_REASONING_LOOP_GUARD_STOP;
++            } else {
++                throw std::runtime_error("reasoning_loop_guard must be one of: off, force-close, stop");
++            }
++        }));
++
++    add((new field_num("reasoning_loop_min_tokens", params.reasoning_loop_guard.min_reasoning_tokens))
++        ->set_hard_limits(0, INT32_MAX)
++        ->set_desc("Minimum hidden reasoning tokens before loop checks"));
++
++    add((new field_num("reasoning_loop_window", params.reasoning_loop_guard.window_tokens))
++        ->set_hard_limits(1, INT32_MAX)
++        ->set_desc("Token tail window for reasoning loop checks"));
++
++    add((new field_num("reasoning_loop_max_period", params.reasoning_loop_guard.max_period))
++        ->set_hard_limits(1, INT32_MAX)
++        ->set_desc("Maximum periodic loop length to check"));
++
++    add((new field_num("reasoning_loop_min_coverage", params.reasoning_loop_guard.min_repeated_coverage))
++        ->set_hard_limits(1, INT32_MAX)
++        ->set_desc("Minimum repeated token coverage before loop trigger"));
++
++    add((new field_num("reasoning_loop_check_interval", params.reasoning_loop_guard.check_interval))
++        ->set_hard_limits(1, INT32_MAX)
++        ->set_desc("Accepted-token interval between loop checks"));
++
++    add((new field_num("reasoning_loop_interventions", params.reasoning_loop_guard.interventions_max))
++        ->set_hard_limits(0, INT32_MAX)
++        ->set_desc("Maximum force-close interventions before stop"));
++
+     return fields;
+ }
+ 
+@@ -500,6 +539,7 @@ task_params eval_llama_cmpl_schema(
+     params.cache_prompt  = params_base.cache_prompt;
+     params.antiprompt    = params_base.antiprompt;
+     params.sse_ping_interval = params_base.sse_ping_interval;
++    params.reasoning_loop_guard = params_base.reasoning_loop_guard;
+ 
+     // enabling this will output extra debug information in the HTTP responses from the server
+     params.verbose       = params_base.verbosity > 9;
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+index 61f2d41..1943817 100644
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -13,6 +13,14 @@
+ #include <cmath>
+ #include <sstream>
+ 
++static const char * server_reasoning_loop_guard_mode_name(common_reasoning_loop_guard_mode value) {
++    switch (value) {
++        case COMMON_REASONING_LOOP_GUARD_OFF:         return "off";
++        case COMMON_REASONING_LOOP_GUARD_FORCE_CLOSE: return "force-close";
++        case COMMON_REASONING_LOOP_GUARD_STOP:        return "stop";
++    }
++    return "off";
++}
+ 
+ //
+ // task_params
+@@ -85,6 +93,13 @@ json task_params::to_json(bool only_metrics) const {
+             {"post_sampling_probs",       post_sampling_probs},
+             {"backend_sampling",          sampling.backend_sampling},
+             {"lora",                      lora},
++            {"reasoning_loop_guard",       server_reasoning_loop_guard_mode_name(reasoning_loop_guard.mode)},
++            {"reasoning_loop_min_tokens",  reasoning_loop_guard.min_reasoning_tokens},
++            {"reasoning_loop_window",      reasoning_loop_guard.window_tokens},
++            {"reasoning_loop_max_period",  reasoning_loop_guard.max_period},
++            {"reasoning_loop_min_coverage", reasoning_loop_guard.min_repeated_coverage},
++            {"reasoning_loop_check_interval", reasoning_loop_guard.check_interval},
++            {"reasoning_loop_interventions", reasoning_loop_guard.interventions_max},
+         };
+     }
+ 
+@@ -144,6 +159,13 @@ json task_params::to_json(bool only_metrics) const {
+         {"post_sampling_probs",       post_sampling_probs},
+         {"backend_sampling",          sampling.backend_sampling},
+         {"lora",                      lora},
++        {"reasoning_loop_guard",       server_reasoning_loop_guard_mode_name(reasoning_loop_guard.mode)},
++        {"reasoning_loop_min_tokens",  reasoning_loop_guard.min_reasoning_tokens},
++        {"reasoning_loop_window",      reasoning_loop_guard.window_tokens},
++        {"reasoning_loop_max_period",  reasoning_loop_guard.max_period},
++        {"reasoning_loop_min_coverage", reasoning_loop_guard.min_repeated_coverage},
++        {"reasoning_loop_check_interval", reasoning_loop_guard.check_interval},
++        {"reasoning_loop_interventions", reasoning_loop_guard.interventions_max},
+     };
+ }
+ 
+@@ -355,10 +377,18 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
+         {"has_new_line",        has_new_line},
+         {"truncated",           truncated},
+         {"stop_type",           stop_type_to_str(stop)},
++        {"stop_detail",         stop_detail},
+         {"stopping_word",       stopping_word},
+         {"tokens_cached",       n_tokens_cached},
+         {"timings",             stats.to_json()},
+     };
++    if (loop_guard_triggered) {
++        res["loop_guard"] = json {
++            {"triggered", true},
++            {"action",    loop_guard_action},
++            {"reason",    loop_guard_reason},
++        };
++    }
+     if (!stream && !probs_output.empty()) {
+         res["completion_probabilities"] = completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
+     }
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index fa65058..c16b545 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -112,6 +112,7 @@ struct task_params {
+ 
+     struct common_params_sampling sampling;
+     struct common_params_speculative speculative;
++    common_reasoning_loop_guard_params reasoning_loop_guard;
+ 
+     // response formatting
+     bool               verbose  = false;
+@@ -444,6 +445,7 @@ struct server_task_result_cmpl_final : server_task_result {
+     int32_t n_tokens_cached;
+     bool has_new_line;
+     std::string stopping_word;
++    std::string stop_detail; // optional finer stop reason (e.g. reasoning_loop_guard)
+     stop_type stop = STOP_TYPE_NONE;
+ 
+     bool post_sampling_probs;
+@@ -452,6 +454,10 @@ struct server_task_result_cmpl_final : server_task_result {
+ 
+     task_params generation_params;
+ 
++    // Reasoning loop guard telemetry (native /completion JSON)
++    bool loop_guard_triggered = false;
++    std::string loop_guard_action;
++    std::string loop_guard_reason;
+ 
+     // response formatting
+     bool               verbose  = false;

@@ -1,0 +1,505 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zerollama <dev@zerollama.local>
+Date: Fri, 1 Jan 2027 20:40:00 +1000
+Subject: [PATCH] ollama-compat: compat loader, ollama_vocab, mtmd C API, and
+ fit
+
+Topic-squashed from b13665 quilt commits: 0001, 0003, 0009, 0011, 0016, 0018, 0108
+---
+ common/fit.cpp                                | 28 ++++++++++
+ src/CMakeLists.txt                            |  8 +++
+ src/llama-grammar.cpp                         | 55 +++++++++++++++----
+ src/llama-grammar.h                           | 13 +++++
+ src/llama-model-loader.cpp                    | 12 ++++
+ src/llama-sampler.cpp                         |  4 +-
+ .../llama-ollama-compat-util.cpp              |  1 +
+ src/ollama-compat/llama-ollama-compat-util.h  |  1 +
+ src/ollama-compat/llama-ollama-compat.cpp     |  1 +
+ src/ollama-compat/llama-ollama-compat.h       |  1 +
+ tools/mtmd/CMakeLists.txt                     |  4 ++
+ tools/mtmd/mtmd-audio.cpp                     |  1 +
+ tools/mtmd/mtmd-model.cpp                     | 17 ++++++
+ tools/mtmd/mtmd.cpp                           | 10 ++++
+ tools/mtmd/mtmd.h                             |  3 +
+ 15 files changed, 147 insertions(+), 12 deletions(-)
+ create mode 120000 src/ollama-compat/llama-ollama-compat-util.cpp
+ create mode 120000 src/ollama-compat/llama-ollama-compat-util.h
+ create mode 120000 src/ollama-compat/llama-ollama-compat.cpp
+ create mode 120000 src/ollama-compat/llama-ollama-compat.h
+
+diff --git a/common/fit.cpp b/common/fit.cpp
+index ee68429..67f3ed1 100644
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -867,6 +867,34 @@ static void common_params_fit_impl(
+             "%s:   - %s: %2" PRIu32 " layers, %6" PRId64 " MiB used, %6" PRId64 " MiB free\n",
+             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, mem[id]/MiB, projected_margin/MiB);
+     }
++
++
++        std::vector<ngl_t> ngl_equal(nd);
++        uint32_t rem = hp_ngl + 1;
++        for (size_t id = 0; id < nd; ++id) {
++            ngl_equal[id].n_layer = rem / (uint32_t)(nd - id);
++            rem -= ngl_equal[id].n_layer;
++            ngl_equal[id].n_part  = 0;
++        }
++
++        llama_model_params mparams_test = *mparams;
++        set_ngl_tensor_split_tbo(ngl_equal, overflow_bufts, mparams_test);
++
++
++        bool equal_fits = true;
++        for (size_t id = 0; id < nd; ++id) {
++                equal_fits = false;
++                break;
++            }
++        }
++
++            }
++            tensor_buft_overrides[0] = { pattern_moe_all.c_str(), ggml_backend_cpu_buffer_type() };
++            tensor_buft_overrides[1] = { nullptr, nullptr };
++            mparams->tensor_buft_overrides = tensor_buft_overrides;
++            return;
++        }
++
+     if (hp_nex == 0 || global_surplus_cpu_moe <= 0) {
+         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
+         return;
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 1638cd8..c594385 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -33,6 +33,7 @@ set(LLAMA_CORE_SOURCES
+     llama-memory-hybrid-iswa.cpp
+     llama-memory-hybrid-idx.cpp
+     llama-memory-recurrent.cpp
++    llama-memory-kv-ext.cpp
+     llama-mmap.cpp
+     llama-model-loader.cpp
+     llama-model-saver.cpp
+@@ -43,6 +44,8 @@ set(LLAMA_CORE_SOURCES
+     llama-vocab-regex.cpp
+     unicode-data.cpp
+     unicode.cpp
++    ollama-compat/llama-ollama-compat.cpp
++    ollama-compat/llama-ollama-compat-util.cpp
+ )
+ 
+ add_library(llama
+@@ -67,14 +70,19 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h
+ configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
+ 
+ target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})
++target_include_directories(llama PRIVATE ollama-compat)
+ target_include_directories(llama PUBLIC ../include)
+ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
+ 
+ find_package(Threads REQUIRED)
+ target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
+ 
++
+ if (BUILD_SHARED_LIBS)
+     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
+     target_compile_definitions(llama PRIVATE LLAMA_BUILD)
++target_compile_definitions(llama PRIVATE LLAMA_KV_EXT_WRITABLE_PAGE_MAP=1)
+     target_compile_definitions(llama PUBLIC  LLAMA_SHARED)
+ endif()
++# zerollama Phase 15 v47: external buffer alias probe + validate (no tensor mutation)
++target_compile_definitions(llama PRIVATE LLAMA_KV_EXT_EXTERNAL_ALIAS=1)
+diff --git a/src/llama-grammar.cpp b/src/llama-grammar.cpp
+index feda326..6d7304c 100644
+--- a/src/llama-grammar.cpp
++++ b/src/llama-grammar.cpp
+@@ -1460,6 +1460,7 @@ llama_grammar_candidates llama_grammar_reject_candidates_for_stack(
+ 
+ struct llama_grammar * llama_grammar_init_impl(
+         const struct llama_vocab * vocab,
++        const struct ollama_vocab * ollama_vocab,
+         const llama_grammar_element ** rules,
+         size_t n_rules,
+         size_t start_rule_index) {
+@@ -1538,6 +1539,7 @@ struct llama_grammar * llama_grammar_init_impl(
+     // then the pointers would be invalidated when the local vec_rules goes out of scope.
+     return new llama_grammar {
+         vocab,
++        ollama_vocab,
+         std::make_shared<const llama_grammar_rules>(std::move(vec_rules)),
+         std::move(stacks),
+         /* .partial_utf8 = */             {},
+@@ -1553,6 +1555,7 @@ struct llama_grammar * llama_grammar_init_impl(
+ 
+ struct llama_grammar * llama_grammar_init_impl(
+         const struct llama_vocab * vocab,
++        const struct ollama_vocab * ollama_vocab,
+                       const char * grammar_str,
+                       const char * grammar_root,
+                               bool lazy,
+@@ -1656,6 +1659,7 @@ struct llama_grammar * llama_grammar_init_impl(
+     // then the pointers would be invalidated when the local vec_rules goes out of scope.
+     return new llama_grammar {
+         vocab,
++        ollama_vocab,
+         std::make_shared<const llama_grammar_rules>(std::move(vec_rules)),
+         std::move(stacks),
+         /* .partial_utf8 = */             {},
+@@ -1678,12 +1682,14 @@ void llama_grammar_free_impl(struct llama_grammar * grammar) {
+ }
+ 
+ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & grammar) {
+-    return new llama_grammar(grammar);
++    // rules is a shared_ptr, so the copy shares the element storage the stacks point at.
++    // o_vocab is not owned here; the clone does not alias it.
++    auto * result = new llama_grammar(grammar);
++    result->o_vocab = nullptr;
++    return result;
+ }
+ 
+ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_data_array * cur_p) {
+-    GGML_ASSERT(grammar.vocab != nullptr);
+-
+     if (grammar.awaiting_trigger) {
+         return;
+     }
+@@ -1704,9 +1710,13 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
+ 
+     for (size_t i = 0; i < cur_p->size; ++i) {
+         const llama_token id      = cur_p->data[i].id;
+-        const std::string & piece = grammar.vocab->token_to_piece(id);
++        const std::string piece = grammar.o_vocab ?
++            grammar.o_vocab->token_to_piece(id) :
++            grammar.vocab->token_to_piece(id);
++
++        const bool is_eog = grammar.o_vocab ? grammar.o_vocab->is_eog(id) : grammar.vocab->is_eog(id);
+ 
+-        if (grammar.vocab->is_eog(id)) {
++        if (is_eog) {
+             if (!allow_eog) {
+                 cur_p->data[i].logit = -INFINITY;
+             }
+@@ -1726,9 +1736,9 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
+ }
+ 
+ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token) {
+-    GGML_ASSERT(grammar.vocab != nullptr);
+-
+-    const auto & piece = grammar.vocab->token_to_piece(token);
++    const std::string piece = grammar.o_vocab ?
++        grammar.o_vocab->token_to_piece(token) :
++        grammar.vocab->token_to_piece(token);
+ 
+     if (grammar.awaiting_trigger) {
+         if (std::find(grammar.trigger_tokens.begin(), grammar.trigger_tokens.end(), token) != grammar.trigger_tokens.end()) {
+@@ -1772,13 +1782,14 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
+         }
+     }
+ 
+-    if (grammar.vocab->is_eog(token)) {
++    const bool is_eog = grammar.o_vocab ? grammar.o_vocab->is_eog(token) : grammar.vocab->is_eog(token);
++    if (is_eog) {
+         for (const auto & stack : grammar.stacks) {
+             if (stack.empty()) {
+                 return;
+             }
+         }
+-        GGML_ABORT("fatal error");
++        GGML_ABORT("grammar error: end of grammar token received but grammar stack is not empty");
+     }
+ 
+     llama_grammar_accept_token(grammar, token, piece);
+@@ -1862,3 +1873,27 @@ void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token toke
+     }
+ }
+ 
++const std::string & ollama_vocab::token_to_piece(const uint32_t token) const {
++    try {
++        return token_to_piece_map.at(token);
++    } catch (const std::out_of_range&) {
++        throw std::runtime_error("Token not found in vocabulary: " + std::to_string(token));
++    }
++}
++
++void ollama_vocab::add_token_pieces(const uint32_t* tokens, size_t n_tokens, const char** pieces) {
++    for (size_t i = 0; i < n_tokens; i++) {
++        token_to_piece_map[tokens[i]] = pieces[i];
++    }
++}
++
++bool ollama_vocab::is_eog(const uint32_t token) const {
++    return special_eog_ids.count(token) > 0;
++}
++
++void ollama_vocab::set_eog_tokens(const uint32_t* tokens, size_t n_tokens) {
++    for (size_t i = 0; i < n_tokens; i++) {
++        special_eog_ids.insert(tokens[i]);
++    }
++}
++
+diff --git a/src/llama-grammar.h b/src/llama-grammar.h
+index fedc709..dbe26f0 100644
+--- a/src/llama-grammar.h
++++ b/src/llama-grammar.h
+@@ -5,10 +5,20 @@
+ #include <map>
+ #include <memory>
+ #include <regex>
++#include <set>
+ #include <string>
+ #include <vector>
+ 
+ struct llama_vocab;
++struct ollama_vocab {
++    std::map<uint32_t, std::string> token_to_piece_map;
++    std::set<uint32_t> special_eog_ids;
++
++    const std::string & token_to_piece(const uint32_t token) const;
++    void add_token_pieces(const uint32_t* tokens, size_t n_tokens, const char** pieces);
++    void set_eog_tokens(const uint32_t* tokens, size_t n_tokens);
++    bool is_eog(const uint32_t token) const;
++};
+ 
+ // grammar element type
+ enum llama_gretype {
+@@ -143,6 +153,7 @@ struct llama_grammar {
+ 
+     // note: allow null vocab for testing (not great)
+     const llama_vocab * vocab;
++    const ollama_vocab * o_vocab;
+ 
+     const std::shared_ptr<const llama_grammar_rules> rules;
+     llama_grammar_stacks stacks;
+@@ -173,12 +184,14 @@ struct llama_grammar {
+ // note: needed for tests (not great)
+ struct llama_grammar * llama_grammar_init_impl(
+         const struct llama_vocab * vocab,
++        const struct ollama_vocab * ollama_vocab,
+         const llama_grammar_element ** rules,
+         size_t n_rules,
+         size_t start_rule_index);
+ 
+ struct llama_grammar * llama_grammar_init_impl(
+         const struct llama_vocab * vocab,
++        const struct ollama_vocab * ollama_vocab,
+                       const char * grammar_str,
+                       const char * grammar_root,
+                               bool lazy,
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 43d001b..76a0b0e 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -5,6 +5,7 @@
+ #include "gguf.h"
+ #include "llama-hparams.h"
+ #include "llama.h"
++#include "llama-ollama-compat.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -585,6 +586,7 @@ llama_model_loader::llama_model_loader(
+         }
+ 
+         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
++        if (llama_ollama_compat::translate_metadata(this, metadata, ctx, arch_name, fname.c_str())) use_mmap = false;
+         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
+ 
+         files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
+@@ -595,6 +597,9 @@ llama_model_loader::llama_model_loader(
+         // so we build a unified tensors index for weights.
+         for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
+             std::string tensor_name = std::string(cur->name);
++            if (llama_ollama_compat::should_skip_tensor(this, tensor_name.c_str())) {
++                continue;
++            }
+             // make sure there is no duplicated tensor names
+             if (weights_map.find(tensor_name) != weights_map.end()) {
+                 throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
+@@ -727,6 +732,9 @@ llama_model_loader::llama_model_loader(
+             const uint16_t file_idx = files.size() - 1;
+             for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
+                 const std::string tensor_name = cur->name;
++                if (llama_ollama_compat::should_skip_tensor(this, tensor_name.c_str())) {
++                    continue;
++                }
+                 auto it = weights_map.find(tensor_name);
+                 if (it != weights_map.end()) {
+                     // only override tensors of the model, not of another extra shard
+@@ -794,6 +802,9 @@ llama_model_loader::llama_model_loader(
+         // Save tensors data offset info of the main file.
+         for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
+             std::string tensor_name = std::string(cur->name);
++            if (llama_ollama_compat::should_skip_tensor(this, tensor_name.c_str())) {
++                continue;
++            }
+             // make sure there is no duplicated tensor names
+             if (weights_map.find(tensor_name) != weights_map.end()) {
+                 throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
+@@ -1885,6 +1896,7 @@ bool llama_model_loader::load_all_data(
+         }
+ 
+         size_t n_size = ggml_nbytes(cur);
++        if (llama_ollama_compat::maybe_load_text_tensor(this, cur, weight->offs)) continue;
+ 
+         const bool from_mapping = use_mmap || lazy.has(cur);
+ 
+diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
+index d8cd441..5668a3e 100644
+--- a/src/llama-sampler.cpp
++++ b/src/llama-sampler.cpp
+@@ -2714,7 +2714,7 @@ static void llama_sampler_grammar_reset(struct llama_sampler * smpl) {
+         trigger_patterns_c.push_back(trigger_pattern.pattern.c_str());
+     }
+ 
+-    auto * grammar_new = llama_grammar_init_impl(ctx->grammar->vocab, ctx->grammar_str.c_str(), ctx->grammar_root.c_str(),
++    auto * grammar_new = llama_grammar_init_impl(ctx->grammar->vocab, nullptr, ctx->grammar_str.c_str(), ctx->grammar_root.c_str(),
+                                                  ctx->grammar->lazy, trigger_patterns_c.data(), trigger_patterns_c.size(),
+                                                  ctx->grammar->trigger_tokens.data(), ctx->grammar->trigger_tokens.size());
+ 
+@@ -2780,7 +2780,7 @@ static struct llama_sampler * llama_sampler_init_grammar_impl(
+     auto * ctx = new llama_sampler_grammar;
+ 
+     if (grammar_str != nullptr && grammar_str[0] != '\0') {
+-        llama_grammar * grammar = llama_grammar_init_impl(vocab, grammar_str, grammar_root, lazy, trigger_patterns, num_trigger_patterns, trigger_tokens, num_trigger_tokens);
++        llama_grammar * grammar = llama_grammar_init_impl(vocab, nullptr, grammar_str, grammar_root, lazy, trigger_patterns, num_trigger_patterns, trigger_tokens, num_trigger_tokens);
+         *ctx = {
+             /* .vocab        = */ vocab,
+             /* .grammar_str  = */ grammar_str,
+diff --git a/src/ollama-compat/llama-ollama-compat-util.cpp b/src/ollama-compat/llama-ollama-compat-util.cpp
+new file mode 120000
+index 0000000..4e86078
+--- /dev/null
++++ b/src/ollama-compat/llama-ollama-compat-util.cpp
+@@ -0,0 +1 @@
++../../../../llama/compat/llama-ollama-compat-util.cpp
+\ No newline at end of file
+diff --git a/src/ollama-compat/llama-ollama-compat-util.h b/src/ollama-compat/llama-ollama-compat-util.h
+new file mode 120000
+index 0000000..5c04c7d
+--- /dev/null
++++ b/src/ollama-compat/llama-ollama-compat-util.h
+@@ -0,0 +1 @@
++../../../../llama/compat/llama-ollama-compat-util.h
+\ No newline at end of file
+diff --git a/src/ollama-compat/llama-ollama-compat.cpp b/src/ollama-compat/llama-ollama-compat.cpp
+new file mode 120000
+index 0000000..79ca0c1
+--- /dev/null
++++ b/src/ollama-compat/llama-ollama-compat.cpp
+@@ -0,0 +1 @@
++../../../../llama/compat/llama-ollama-compat.cpp
+\ No newline at end of file
+diff --git a/src/ollama-compat/llama-ollama-compat.h b/src/ollama-compat/llama-ollama-compat.h
+new file mode 120000
+index 0000000..dbe5b30
+--- /dev/null
++++ b/src/ollama-compat/llama-ollama-compat.h
+@@ -0,0 +1 @@
++../../../../llama/compat/llama-ollama-compat.h
+\ No newline at end of file
+diff --git a/tools/mtmd/CMakeLists.txt b/tools/mtmd/CMakeLists.txt
+index 460c96f..3ddb6d5 100644
+--- a/tools/mtmd/CMakeLists.txt
++++ b/tools/mtmd/CMakeLists.txt
+@@ -131,6 +131,10 @@ set_source_files_properties(${MTMD_CORE_SOURCES}
+ target_link_libraries     (mtmd PUBLIC ggml llama)
+ target_link_libraries     (mtmd PRIVATE Threads::Threads vendor::hash vendor::miniaudio vendor::wuffs vendor::sheredom)
+ target_include_directories(mtmd PUBLIC  .)
++target_include_directories(mtmd PRIVATE ../..)
++target_include_directories(mtmd PRIVATE ../../vendor)
++target_include_directories(mtmd PRIVATE ../../src/ollama-compat)
++target_compile_definitions(mtmd PRIVATE OLLAMA_COMPAT_MTMD_BUILD)
+ target_compile_features   (mtmd PRIVATE cxx_std_17)
+ 
+ # for M_PI, set here because a unity batch can include <cmath> before the source that needs it
+diff --git a/tools/mtmd/mtmd-audio.cpp b/tools/mtmd/mtmd-audio.cpp
+index 363506d..45a52fd 100644
+--- a/tools/mtmd/mtmd-audio.cpp
++++ b/tools/mtmd/mtmd-audio.cpp
+@@ -1,3 +1,4 @@
++#define _USE_MATH_DEFINES // for M_PI
+ #include "mtmd-audio.h"
+ #include "mtmd-subcontext.h"
+ #include "models/models.h"
+diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
+index d770d24..88cd652 100644
+--- a/tools/mtmd/mtmd-model.cpp
++++ b/tools/mtmd/mtmd-model.cpp
+@@ -7,6 +7,7 @@
+ #include "ggml-alloc.h"
+ #include "ggml-backend.h"
+ #include "gguf.h"
++#include "llama-ollama-compat.h"
+ 
+ #include <algorithm>
+ #include <cassert>
+@@ -65,6 +66,10 @@ struct mtmd_model_loader {
+ 
+         ctx_meta.reset(meta);
+ 
++        // Ollama monolithic GGUF (text + embedded vision): rewrite metadata and
++        // tensor names into the upstream mmproj shape before the loader runs.
++        llama_ollama_compat::translate_clip_metadata(ctx_gguf.get(), meta);
++
+         const int n_tensors = gguf_get_n_tensors(ctx_gguf.get());
+ 
+         // print gguf info
+@@ -4750,6 +4755,9 @@ struct mtmd_model_loader {
+                     auto it_off = tensor_offset.find(t->name);
+                     GGML_ASSERT(it_off != tensor_offset.end() && "no offset for tensor");
+                     const size_t offset = it_off->second;
++                    if (llama_ollama_compat::maybe_load_tensor(cur, fname.c_str(), offset, buft)) {
++                        continue;
++                    }
+                     fin.seekg(offset, std::ios::beg);
+                     if (!fin) {
+                         throw std::runtime_error(mtmd_format("%s: failed to seek for tensor %s\n", __func__, t->name));
+@@ -5515,6 +5523,15 @@ size_t mtmd_model::cbx_read_tensor(const char * name, float * out, size_t n_max)
+ }
+ 
+ int mtmd_model::n_mmproj_embd() const {
++    const auto projector_type = PROJECTOR_TYPE_NAMES.find(proj_type);
++    if (projector_type != PROJECTOR_TYPE_NAMES.end()) {
++        if (int n = llama_ollama_compat::maybe_clip_mmproj_embd(
++                projector_type->second.c_str(),
++                hparams.projection_dim); n > 0) {
++            return n;
++        }
++    }
++
+     switch (proj_type) {
+         case PROJECTOR_TYPE_LDP:
+             return mm_model_block_1_block_2_1_b->ne[0];
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index 29ab39e..7475af6 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -594,6 +594,16 @@ const char * mtmd_default_marker() {
+     return "<__media__>";
+ }
+ 
++mtmd_input_text * mtmd_input_text_init(const char * text, bool add_special, bool parse_special) {
++    return new mtmd_input_text{text, add_special, parse_special};
++}
++
++void mtmd_input_text_free(mtmd_input_text * input_text) {
++    if (input_text) {
++        delete input_text;
++    }
++}
++
+ static mtmd_flash_attn_type mtmd_to_flash_attn_type(enum llama_flash_attn_type flash_attn_type) {
+     switch (flash_attn_type) {
+         case LLAMA_FLASH_ATTN_TYPE_AUTO:     return MTMD_FLASH_ATTN_TYPE_AUTO;
+diff --git a/tools/mtmd/mtmd.h b/tools/mtmd/mtmd.h
+index 52c6945..a35c05e 100644
+--- a/tools/mtmd/mtmd.h
++++ b/tools/mtmd/mtmd.h
+@@ -104,6 +104,9 @@ typedef struct mtmd_input_part   mtmd_input_part;
+ typedef struct mtmd_batch        mtmd_batch;
+ typedef struct mtmd_gen_state    mtmd_gen_state;
+ 
++MTMD_API mtmd_input_text * mtmd_input_text_init(const char * text, bool add_special, bool parse_special);
++MTMD_API void                mtmd_input_text_free(mtmd_input_text * input_text);
++
+ typedef bool (*mtmd_progress_callback)(float progress, void * user_data);
+ 
+ struct mtmd_context_params {

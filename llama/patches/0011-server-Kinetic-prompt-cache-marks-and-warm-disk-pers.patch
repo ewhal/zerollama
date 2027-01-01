@@ -1,0 +1,3332 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zerollama <dev@zerollama.local>
+Date: Fri, 1 Jan 2027 20:40:01 +1000
+Subject: [PATCH] server: Kinetic prompt-cache marks and warm-disk persistence
+
+Topic-squashed from b13665 quilt commits: 0146, 0151, 0152, 0153, 0159, 0160, 0161, 0162, 0163, 0165, 0166, 0167, 0168, 0169, 0170
+---
+ common/arg.cpp                     |   10 +-
+ common/common.h                    |    1 +
+ include/llama.h                    |    4 +
+ src/llama-context.cpp              |   14 +
+ src/llama-kv-cache-iswa.cpp        |    6 +
+ src/llama-kv-cache-iswa.h          |    1 +
+ src/llama-kv-cache.cpp             |   32 +
+ src/llama-kv-cache.h               |    1 +
+ src/llama-mark-grid.h              |   88 ++
+ src/llama-memory-hybrid-idx.cpp    |   10 +
+ src/llama-memory-hybrid-idx.h      |    2 +
+ src/llama-memory-hybrid-iswa.cpp   |    8 +
+ src/llama-memory-hybrid-iswa.h     |    1 +
+ src/llama-memory-hybrid.cpp        |    8 +
+ src/llama-memory-hybrid.h          |    1 +
+ src/llama-memory-recurrent.cpp     |   21 +
+ src/llama-memory-recurrent.h       |    2 +
+ src/llama-memory.h                 |   12 +
+ tools/server/server-context.cpp    |  500 ++++++++++-
+ tools/server/server-queue.cpp      |   17 +-
+ tools/server/server-queue.h        |    8 +
+ tools/server/server-settle.h       |   68 ++
+ tools/server/server-slot-sched.cpp |  192 +++-
+ tools/server/server-slot-sched.h   |   18 +
+ tools/server/server-warm-cost.h    |  164 ++++
+ tools/server/server-warm-cover.h   |  132 +++
+ tools/server/server-warm-disk.h    | 1298 ++++++++++++++++++++++++++++
+ 27 files changed, 2585 insertions(+), 34 deletions(-)
+ create mode 100644 src/llama-mark-grid.h
+ create mode 100644 tools/server/server-settle.h
+ create mode 100644 tools/server/server-warm-cost.h
+ create mode 100644 tools/server/server-warm-cover.h
+ create mode 100644 tools/server/server-warm-disk.h
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 61737df..51e37bf 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1755,6 +1755,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+     ).set_env("LLAMA_ARG_CTX_CHECKPOINTS").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+     add_opt(common_arg(
+         {"-cpent", "--checkpoint-every-n-tokens"}, "N",
++        string_format(
++            "checkpoint every N tokens during prefill (default: %d)\n"
++            "0 = auto: a 256-token grid on hybrid and recurrent models, no extra grid otherwise\n"
++            "-1 = disable the grid\n"
++            "8192 on a hybrid or recurrent model is treated as auto (legacy profile spacing)",
++            params.checkpoint_every_nt),
+         [](common_params & params, int value) {
+             params.checkpoint_every_nt = value;
+         }
+@@ -1771,7 +1777,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
+     add_opt(common_arg(
+         {"-cram", "--cache-ram"}, "N",
+-        string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
++        string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable). "
++            "Saved prompts are also written under the llama.cpp cache directory and reused after a restart (LLAMA_WARM_DISK=0 turns the copy off). "
++            "A saved prompt is restored only when that is faster than running it again (LLAMA_WARM_COST=0 disables the check) "
+             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
+         [](common_params & params, int value) {
+             params.cache_ram_mib = value;
+diff --git a/common/common.h b/common/common.h
+index b1a6218..a64c2bf 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -693,6 +693,7 @@ struct common_params {
+     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
+     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
+     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
++    int32_t checkpoint_every_nt = 0;     // 0 = auto mark grid, -1 = off, >0 = every N prefill tokens
+     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
+     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+     std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
+diff --git a/include/llama.h b/include/llama.h
+index a4b102b..46f7089 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -611,6 +611,10 @@ extern "C" {
+ 
+     LLAMA_API const struct llama_model * llama_get_model   (const struct llama_context * ctx);
+     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
++
++    // One recurrent cell and one attention token, in bytes. Either is 0 when
++    // this context has no such cache. Null pointers are skipped.
++    LLAMA_API void llama_get_mark_cost(const struct llama_context * ctx, size_t * recurrent, size_t * per_token);
+     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
+ 
+     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 3c16dc5..595a87a 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -5462,6 +5462,20 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
+     return ctx->get_memory();
+ }
+ 
++void llama_get_mark_cost(const struct llama_context * ctx, size_t * recurrent, size_t * per_token) {
++    size_t rec = 0;
++    size_t tok = 0;
++    if (ctx && ctx->get_memory()) {
++        const llama_mark_cost cost = ctx->get_memory()->mark_cost();
++        rec = cost.recurrent;
++        tok = cost.per_token;
++    }
++    if (recurrent) {
++        *recurrent = rec;
++    }
++    if (per_token) {
++        *per_token = tok;
++    }
+ }
+ 
+ float * llama_get_embeddings_nextn(llama_context * ctx) {
+diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
+index 815a7ce..6d233b0 100644
+--- a/src/llama-kv-cache-iswa.cpp
++++ b/src/llama-kv-cache-iswa.cpp
+@@ -168,6 +168,12 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
+     return mb;
+ }
+ 
++llama_mark_cost llama_kv_cache_iswa::mark_cost() const {
++    llama_mark_cost cost = kv_base->mark_cost();
++    const llama_mark_cost swa = kv_swa->mark_cost();
++    cost.recurrent += swa.recurrent;
++    cost.per_token += swa.per_token;
++    return cost;
+ }
+ 
+ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+diff --git a/src/llama-kv-cache-iswa.h b/src/llama-kv-cache-iswa.h
+index 9dc628e..46e0725 100644
+--- a/src/llama-kv-cache-iswa.h
++++ b/src/llama-kv-cache-iswa.h
+@@ -84,6 +84,7 @@ public:
+ 
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+ 
++    llama_mark_cost mark_cost() const override;
+ 
+     // state write/load
+ 
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index ffaa8be..a064321 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1,5 +1,6 @@
+ #include "llama-kv-cache.h"
+ 
++#include "llama-mark-grid.h"
+ #include "llama-impl.h"
+ #include "llama-io.h"
+ #include "llama-model.h"
+@@ -1427,6 +1428,37 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown()
+     return ret;
+ }
+ 
++llama_mark_cost llama_kv_cache::mark_cost() const {
++    llama_mark_cost cost;
++    // A layer reused by another model layer points at the same tensors.
++    std::unordered_set<const ggml_tensor *> seen;
++    for (const auto & layer : layers) {
++        if (!layer.k || layer.k->ne[1] <= 0) {
++            continue;
++        }
++        const int64_t npos = layer.k->ne[1];
++        const int64_t nstr = layer.k->ne[2] > 0 ? layer.k->ne[2] : 1;
++        size_t token = 0;
++        const ggml_tensor * ts[] = { layer.k, layer.v, layer.k_idx, layer.k_scale, layer.v_scale };
++        for (const ggml_tensor * t : ts) {
++            if (!t || !seen.insert(t).second) {
++                continue;
++            }
++            token += ggml_nbytes(t) / (size_t) (npos * nstr);
++        }
++        // A window that overwrites itself is part of the mark: one sequence's
++        // window, not one token of a cache that can be cut back.
++        if (llama_mark_window(n_swa, n_seq_max, (uint64_t) npos)) {
++            if (token > 0 && (size_t) n_swa > SIZE_MAX / token) {
++                cost.recurrent = SIZE_MAX;
++            } else {
++                cost.recurrent += token * (size_t) n_swa;
++            }
++        } else {
++            cost.per_token += token;
++        }
++    }
++    return cost;
+ }
+ 
+ llama_memory_context_ptr llama_kv_cache::init_batch(
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 5949a90..05a93db 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -161,6 +161,7 @@ public:
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+ 
+     uint32_t n_layers_in_file() const override;
++    llama_mark_cost mark_cost() const override;
+ 
+     // state write/load
+ 
+diff --git a/src/llama-mark-grid.h b/src/llama-mark-grid.h
+new file mode 100644
+index 0000000..a08625b
+--- /dev/null
++++ b/src/llama-mark-grid.h
+@@ -0,0 +1,88 @@
++#pragma once
++
++#include <cstdint>
++
++// Spacing of prompt marks on a model that cannot rewind.
++// `mark` is one recurrent cell. `per_token` is one token of the attention
++// cache. The gap is wide enough that a mark costs about as much memory as
++// the attention cache between two marks, and it stays a multiple of 256
++// between 256 and 8192. An unknown mark keeps the 256-token minimum.
++// A recurrent model with no attention cache uses one byte per token, so the
++// gap widens to the cap.
++
++// True when this cache is a sliding window that overwrites old positions.
++// `cells` is the cache length. A full-size cache is longer than one window
++// per sequence plus a batch of slack, and that cache rewinds in place.
++inline bool llama_mark_window(uint32_t n_swa, uint32_t n_seq, uint64_t cells) {
++    if (n_swa == 0 || n_seq == 0 || cells == 0) {
++        return false;
++    }
++    const uint64_t ring = (uint64_t) n_swa * (uint64_t) n_seq + 2048;
++    return cells <= ring;
++}
++
++inline int32_t llama_mark_spacing(uint64_t mark, uint64_t per_token) {
++    if (mark == 0) {
++        return 256;
++    }
++    if (per_token == 0) {
++        per_token = 1;
++    }
++    uint64_t n = mark / per_token;
++    if (n >= 8192) {
++        return 8192;
++    }
++    n = ((n + 255) / 256) * 256;
++    if (n < 256) {
++        n = 256;
++    }
++    return (int32_t) n;
++}
++
++#if defined(LLAMA_MARK_GRID_TEST)
++#include <cstdio>
++
++int main() {
++    if (llama_mark_spacing(0, 1000) != 256) {
++        return 1;
++    }
++    if (llama_mark_spacing(100, 1000) != 256) {
++        return 1;
++    }
++    if (llama_mark_spacing(256ull * 1000, 1000) != 256) {
++        return 1;
++    }
++    if (llama_mark_spacing(257ull * 1000, 1000) != 512) {
++        return 1;
++    }
++    if (llama_mark_spacing(512ull * 1000, 1000) != 512) {
++        return 1;
++    }
++    if (llama_mark_spacing(100000ull * 1000, 1000) != 8192) {
++        return 1;
++    }
++    if (llama_mark_spacing(8192, 1) != 8192) {
++        return 1;
++    }
++    if (llama_mark_spacing(5000, 0) != 5120) {
++        return 1;
++    }
++    if (llama_mark_window(0, 1, 4608) || llama_mark_window(4096, 0, 4608) || llama_mark_window(4096, 1, 0)) {
++        return 1;
++    }
++    // A ring of one window plus a batch.
++    if (!llama_mark_window(4096, 1, 4608)) {
++        return 1;
++    }
++    // One window per sequence, unified.
++    if (!llama_mark_window(4096, 4, 4096ull * 4 + 512)) {
++        return 1;
++    }
++    // A full context is longer than the window and rewinds in place.
++    if (llama_mark_window(4096, 1, 8192)) {
++        return 1;
++    }
++    std::printf("mark grid ok\n");
++    return 0;
++}
++#endif
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 0e26705..213467e 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -246,6 +246,16 @@ void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_p
+     }
+ }
+ 
++llama_mark_cost llama_memory_hybrid_idx::mark_cost() const {
++    llama_mark_cost cost = llama_memory_hybrid::mark_cost();
++    if (mem_idx) {
++        const llama_mark_cost idx = mem_idx->mark_cost();
++        cost.recurrent += idx.recurrent;
++        cost.per_token += idx.per_token;
++    }
++    return cost;
++}
++
+ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_breakdown() const {
+     std::map<ggml_backend_buffer_type_t, size_t> mb = llama_memory_hybrid::memory_breakdown();
+ 
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index a53ae74..284e740 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -71,6 +71,8 @@ public:
+ 
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+ 
++    llama_mark_cost mark_cost() const override;
++
+     // state write/load
+ 
+     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
+diff --git a/src/llama-memory-hybrid-iswa.cpp b/src/llama-memory-hybrid-iswa.cpp
+index e068871..50b9908 100644
+--- a/src/llama-memory-hybrid-iswa.cpp
++++ b/src/llama-memory-hybrid-iswa.cpp
+@@ -200,6 +200,14 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_iswa::memory_br
+     return mb;
+ }
+ 
++llama_mark_cost llama_memory_hybrid_iswa::mark_cost() const {
++    llama_mark_cost cost = mem_attn->mark_cost();
++    const llama_mark_cost recr = mem_recr->mark_cost();
++    cost.recurrent += recr.recurrent;
++    cost.per_token += recr.per_token;
++    return cost;
++}
++
+ void llama_memory_hybrid_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+     mem_attn->state_write(io, seq_id, flags);
+     mem_recr->state_write(io, seq_id, flags);
+diff --git a/src/llama-memory-hybrid-iswa.h b/src/llama-memory-hybrid-iswa.h
+index 80efef1..b29d2b0 100644
+--- a/src/llama-memory-hybrid-iswa.h
++++ b/src/llama-memory-hybrid-iswa.h
+@@ -74,6 +74,7 @@ public:
+ 
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+ 
++    llama_mark_cost mark_cost() const override;
+ 
+     // state write/load
+ 
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+index b594a2e..a89bc82 100644
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -200,6 +200,14 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::memory_breakdo
+     return mb;
+ }
+ 
++llama_mark_cost llama_memory_hybrid::mark_cost() const {
++    llama_mark_cost cost = mem_attn->mark_cost();
++    const llama_mark_cost recr = mem_recr->mark_cost();
++    cost.recurrent += recr.recurrent;
++    cost.per_token += recr.per_token;
++    return cost;
++}
++
+ void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+     mem_attn->state_write(io, seq_id, flags);
+     mem_recr->state_write(io, seq_id, flags);
+diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
+index 305e252..1e4dcdd 100644
+--- a/src/llama-memory-hybrid.h
++++ b/src/llama-memory-hybrid.h
+@@ -76,6 +76,7 @@ public:
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+ 
+     uint32_t n_layers_in_file() const override;
++    llama_mark_cost mark_cost() const override;
+ 
+     // state write/load
+ 
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index cb00a9f..79b3fb9 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -482,6 +482,27 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_brea
+     return ctxs_bufs.memory_breakdown();
+ }
+ 
++llama_mark_cost llama_memory_recurrent::mark_cost() const {
++    llama_mark_cost cost;
++    auto add = [&](const ggml_tensor * t) {
++        if (!t || t->ne[1] <= 0) {
++            return;
++        }
++        // ne[1] is every sequence's cells, including rollback planes. One row is one cell.
++        cost.recurrent += ggml_nbytes(t) / (size_t) t->ne[1];
++    };
++    for (const ggml_tensor * t : r_l) {
++        add(t);
++    }
++    for (const ggml_tensor * t : s_l) {
++        add(t);
++    }
++    for (const ggml_tensor * t : p_l) {
++        add(t);
++    }
++    return cost;
++}
++
+ llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+     do {
+         balloc.split_reset();
+diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
+index f444b9b..77f3f25 100644
+--- a/src/llama-memory-recurrent.h
++++ b/src/llama-memory-recurrent.h
+@@ -56,6 +56,8 @@ public:
+ 
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+ 
++    llama_mark_cost mark_cost() const override;
++
+     bool prepare(const std::vector<llama_ubatch> & ubatches);
+ 
+     // find a contiguous slot of memory cells and emplace the ubatch there
+diff --git a/src/llama-memory.h b/src/llama-memory.h
+index 6ccc05e..557ead9 100644
+--- a/src/llama-memory.h
++++ b/src/llama-memory.h
+@@ -106,6 +106,12 @@ using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;
+ 
+ // general concept of LLM memory
+ // the KV cache is a type of LLM memory, but there can be other types
++// One cell of state that cannot be rewound, and one token of the attention cache.
++struct llama_mark_cost {
++    size_t recurrent = 0;
++    size_t per_token = 0;
++};
++
+ struct llama_memory_i {
+     // this callback is used to filter out layers that should not be included in the cache
+     using layer_filter_cb = std::function<bool(int32_t il)>;
+@@ -177,6 +183,12 @@ struct llama_memory_i {
+ 
+     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
+     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
++
++    // Bytes of one recurrent cell and of one attention token. The default is
++    // a cache that rewinds in place and has neither measured.
++    virtual llama_mark_cost mark_cost() const {
++        return {};
++    }
+ };
+ 
+ using llama_memory_ptr = std::unique_ptr<llama_memory_i>;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 45f712f..9f73ef3 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -11,6 +11,7 @@
+ #include "server-realtime.h"
+ #include "server-schema.h"
+ #include "server-slot-sched.h"
++#include "server-settle.h"
+ #include "server-stream.h"
+ 
+ #include "build-info.h"
+@@ -18,6 +19,8 @@
+ #include "fit.h"
+ #include "llama.h"
+ #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
++#include "llama-mark-grid.h"
++#include "llama-model.h"
+ #include "log.h"
+ #include "sampling.h"
+ #include "speculative.h"
+@@ -25,6 +28,7 @@
+ #include "mtmd-helper.h"
+ #include "base64.hpp"
+ 
++#include <iterator>
+ 
+ #include <algorithm>
+ #include <cstddef>
+@@ -39,6 +43,27 @@
+ 
+ namespace {
+ 
++// Kinetic warm-start grid (grid() in kinetic-models warm/mod.rs).
++// A full attention cache rewinds in place. A recurrent state does not, and
++// neither does a sliding window once it starts overwriting old positions.
++// Prefill records a checkpoint on this grid and a later prompt resumes from
++// the last shared mark instead of replaying from token 0.
++//
++// 0 is auto. 8192 is the historical spacing GPU profiles still pass as
++// --checkpoint-every-n-tokens. On a model that cannot rewind, both mean the
++// measured grid: wide enough that one mark costs about as much as the
++// attention cache between two marks, always a multiple of 256 from 256 to
++// 8192. Any other positive value is an explicit grid. Negative disables it.
++static int32_t mark_grid_from_every(int32_t every, bool needs_mark, size_t recurrent, size_t per_token) {
++    if (every < 0) {
++        return 0;
++    }
++    if (needs_mark && (every == 0 || every == 8192)) {
++        return llama_mark_spacing(recurrent, per_token);
++    }
++    return every > 0 ? every : 0;
++}
++
+ static uint64_t estimate_mmproj_file_bytes(const char * path) {
+     llama_model_params mp = llama_model_default_params();
+     mp.no_alloc  = true;
+@@ -375,6 +400,16 @@ struct server_slot {
+     // used to determine the slot that has been used the longest
+     int64_t t_last_used = -1;
+ 
++    // GPU resume. settle_grid is the prompt batch size. settle_trusted is the
++    // last full batch a later request may reuse (<0 means the whole sequence).
++    // settle_cell is the next batch to rewrite while idle, or <0 when idle
++    // work is finished.
++    int32_t settle_grid    = 0;
++    int32_t settle_trusted = -1;
++    int32_t settle_cell    = -1;
++    int32_t settle_to      = 0;
++    int64_t t_settle_ms    = 0;
++
+     // generation props
+     int32_t n_ctx   = 0;  // context size per slot
+     int32_t n_keep  = 0;
+@@ -423,11 +458,48 @@ struct server_slot {
+     slot_state   preempt_state = SLOT_STATE_IDLE;
+     uint64_t     preempt_epoch = 0;
+ 
+-    bool prompt_save(server_prompt_cache & prompt_cache) const {
++    bool prompt_save(server_prompt_cache & prompt_cache) {
+         if (prompt.tokens.size() == 0) {
+             return false;
+         }
+ 
++        // Nothing before the first full batch was a resume point. Skip the
++        // copy; the next request runs the sequence again.
++        if (settle_trusted == 0) {
++            return false;
++        }
++
++        // A reply continues past the resume point. Copy the prefix, then put
++        // the tail tokens back so an idle rewrite can run them as a prompt.
++        struct restore_tail {
++            server_tokens & tokens;
++            llama_tokens    tail;
++            bool            on = false;
++            restore_tail(server_tokens & tokens, llama_tokens tail, bool on)
++                : tokens(tokens), tail(std::move(tail)), on(on) {}
++            ~restore_tail() {
++                if (!on) {
++                    return;
++                }
++                for (llama_token tok : tail) {
++                    tokens.push_back(tok);
++                }
++            }
++        } restore(prompt.tokens, {}, false);
++
++        if (settle_trusted > 0 && settle_trusted < prompt.n_tokens()) {
++            const llama_tokens & all = prompt.tokens.get_tokens();
++            const llama_pos cut = prompt.tokens.pos_next(settle_trusted);
++            // seq_pos_min is the sliding-window tail, not the first token.
++            // A cut at the resume mark deletes that tail. The next prompt then
++            // has n_past > 0 and pos_min == -1, and pre_decode aborts.
++            const llama_pos pos_min = ctx_tgt ? llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), id) : -1;
++            if (pos_min >= 0 && pos_min < cut) {
++                restore.tail.assign(all.begin() + settle_trusted, all.end());
++                mem.seq_rm(id, cut, -1);
++                prompt.tokens.keep_first((size_t) settle_trusted);
++                restore.on = true;
++            }
+         }
+ 
+         const int64_t t_start = ggml_time_us();
+@@ -440,8 +512,76 @@ struct server_slot {
+         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
+                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
+ 
++        {
++            size_t kept = cur_size;
++            for (const auto & ck : prompt.checkpoints) {
++                kept += ck->size();
++            }
++            if (!prompt_cache.cost.worth(prompt.tokens.size(), kept)) {
++                SLT_TRC(*this, "prompt cache skipped, running %d tokens is faster than restoring %.3f MiB\n",
++                        (int) prompt.tokens.size(), kept / (1024.0 * 1024.0));
++                return false;
++            }
++        }
++
++        auto save_disk = [&](server_prompt_cache_state * saved) {
++            if (!prompt_cache.warm || prompt.tokens.has_mtmd || prompt.tokens.empty()) {
++                return;
++            }
++            if (prompt.tokens.size() > llama_warm_disk::k_max_tokens || prompt.checkpoints.size() > llama_warm_disk::k_max_ckpts) {
++                return;
++            }
++            if (!lora_get_enabled_ids(prompt.lora).empty()) {
++                return;
++            }
++            if (saved == nullptr && prompt_cache.contains(prompt)) {
++                return;
++            }
++            uint64_t payload = (uint64_t) cur_size_tgt + (uint64_t) cur_size_dft;
++            for (const auto & ck : prompt.checkpoints) {
++                payload += (uint64_t) ck->data_tgt.size() + (uint64_t) ck->data_dft.size() + (uint64_t) ck->data_spec.size();
++            }
++            if (cur_size_tgt == 0 || payload > prompt_cache.warm->budget()) {
++                return;
++            }
++            try {
++                llama_warm_entry ent;
++                const auto & toks = prompt.tokens.get_tokens();
++                ent.tokens.assign(toks.begin(), toks.end());
++                if (saved) {
++                    ent.main.assign(saved->data.main.begin(), saved->data.main.end());
++                    ent.drft.assign(saved->data.drft.begin(), saved->data.drft.end());
++                } else {
++                    ent.main.resize(cur_size_tgt);
++                    ent.drft.resize(cur_size_dft);
++                    const size_t n1 = llama_state_seq_get_data_ext(ctx_tgt, ent.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
++                    const size_t n2 = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, ent.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
++                    if (n1 != cur_size_tgt || n2 != cur_size_dft) {
++                        return;
++                    }
++                }
++                ent.ckpts.reserve(prompt.checkpoints.size());
++                for (const auto & ck : prompt.checkpoints) {
++                    llama_warm_ckpt c;
++                    c.n_tokens = ck->n_tokens;
++                    c.id_task  = (int32_t) ck->id_task;
++                    c.pos_min  = ck->pos_min;
++                    c.pos_max  = ck->pos_max;
++                    c.tgt.assign(ck->data_tgt.begin(), ck->data_tgt.end());
++                    c.dft.assign(ck->data_dft.begin(), ck->data_dft.end());
++                    c.spec = ck->data_spec;
++                    ent.ckpts.push_back(std::move(c));
++                }
++                ent.prefill_s   = saved != nullptr ? saved->prefill_s : prompt_cache.cost.token_s;
++                prompt_cache.warm->store(std::move(ent));
++            } catch (const std::bad_alloc &) {
++                SLT_WRN(*this, "%s", "prompt disk cache skipped, out of memory\n");
++            }
++        };
++
+         auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+         if (cur == nullptr) {
++            save_disk(nullptr);
+             return false;
+         }
+ 
+@@ -453,6 +593,8 @@ struct server_slot {
+             return false;
+         }
+ 
++        save_disk(cur);
++
+         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+ 
+         return true;
+@@ -475,6 +617,35 @@ struct server_slot {
+         prompt.clear();
+ 
+         shares_cells = false;
++        settle_trusted = -1;
++        settle_cell    = -1;
++        settle_to      = 0;
++    }
++
++    // Record the resume point after a reply. Prompt-only sequences stay as
++    // they are: every token was written by a prompt batch.
++    void arm_settle() {
++        settle_cell    = -1;
++        settle_to      = 0;
++        settle_trusted = -1;
++        t_settle_ms    = 0;
++        if (settle_grid < 32 || !task || prompt.tokens.has_mtmd) {
++            return;
++        }
++        const int32_t n_all    = prompt.n_tokens();
++        const int32_t n_prompt = task->n_tokens();
++        if (n_prompt <= 0 || n_all <= n_prompt) {
++            return;
++        }
++        const int32_t mark = llama_settle_mark(n_prompt, settle_grid);
++        const int32_t end  = llama_settle_end(mark, n_all, settle_grid);
++        settle_trusted = mark;
++        if (end > mark) {
++            settle_cell = mark;
++            settle_to   = end;
++            t_settle_ms = ggml_time_ms();
++        }
++        SLT_TRC(*this, "GPU resume at token %d through %d\n", settle_trusted, end);
+     }
+ 
+     std::vector<common_adapter_lora_info> lora;
+@@ -792,6 +963,7 @@ struct server_slot {
+                 prompt_clear();
+             }
+ 
++            arm_settle();
+ 
+             callback_on_reset(*this);
+ 
+@@ -1259,6 +1431,12 @@ private:
+     // n_swa for server_prompt::get_reuse(): 0 with a recurrent state, which holds one position only
+     int32_t n_swa_reuse;
+ 
++    // Prefill checkpoint spacing. 0 means no extra marks beyond turn boundaries.
++    int32_t prompt_mark_grid = 0;
++
++    // GPU prompt batch used as a resume grid. 0 keeps the whole sequence.
++    int32_t settle_grid = 0;
++
+     // slots / clients
+     std::vector<server_slot> slots;
+ 
+@@ -1635,6 +1813,21 @@ private:
+ 
+         // the min position of a hybrid memory is the position of its recurrent state, not the start of the SWA window
+         n_swa_reuse = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt) ? 0 : n_swa;
++        {
++            const bool cannot_rewind = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
++            size_t mark_bytes = 0;
++            size_t token_bytes = 0;
++            llama_get_mark_cost(ctx_tgt, &mark_bytes, &token_bytes);
++            // swa_full cleared n_swa above. A pure window uses the measured
++            // bytes; an unmeasured one keeps the turn and end checkpoints.
++            const bool needs_mark = cannot_rewind || (n_swa > 0 && mark_bytes > 0);
++            prompt_mark_grid = params_base.n_ctx_checkpoints > 0
++                    ? mark_grid_from_every(params_base.checkpoint_every_nt, needs_mark, mark_bytes, token_bytes)
++                    : 0;
++            if (needs_mark && prompt_mark_grid > 0) {
++                SRV_DBG("mark grid from %zu mark bytes and %zu bytes per token\n", mark_bytes, token_bytes);
++            }
++        }
+         // Multi-GPU SWA (gemma4 iswa dual-KV): creating context checkpoints during
+         // prefill dumps PARTIAL_ONLY state via llama_state_seq_get_data_ext and
+         // reliably hits CUDA illegal access on the secondary device. Prefer full
+@@ -1652,6 +1845,7 @@ private:
+                 SRV_WRN("disabling ctx-checkpoints (%d -> 0): multi-GPU SWA checkpoint dump is unsafe\n",
+                         params_base.n_ctx_checkpoints);
+                 params_base.n_ctx_checkpoints = 0;
++                prompt_mark_grid = 0;
+             }
+         }
+ 
+@@ -1781,6 +1975,29 @@ private:
+             }
+         }
+ 
++        settle_grid = 0;
++        {
++            bool has_gpu = false;
++            for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
++                const enum ggml_backend_dev_type type = ggml_backend_dev_type(ggml_backend_dev_get(i));
++                if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
++                    has_gpu = true;
++                    break;
++                }
++            }
++            const char * settle_off = getenv("LLAMA_SETTLE");
++            const bool off = settle_off && settle_off[0] == '0';
++            // A draft context has its own cache; leave both sequences alone.
++            if (!off && has_gpu && params_base.n_gpu_layers != 0 && ctx_dft == nullptr &&
++                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && ctx_tgt != nullptr) {
++                const int32_t grid = (int32_t) llama_n_ubatch(ctx_tgt);
++                if (grid >= 32) {
++                    settle_grid = grid;
++                    SRV_INF("GPU prompt resumes on a %d-token grid; the reply is rewritten while idle (LLAMA_SETTLE=0 disables)\n", settle_grid);
++                }
++            }
++        }
++
+         for (int i = 0; i < params_base.n_parallel; i++) {
+             server_slot & slot = slots[i];
+ 
+@@ -1790,6 +2007,7 @@ private:
+             slot.mem.init(ctx_tgt, ctx_dft);
+             slot.spec    = spec.get();
+             slot.n_ctx   = n_ctx_slot();
++            slot.settle_grid = settle_grid;
+ 
+             slot.mctx                   = mctx;
+             slot.prompt.tokens.has_mtmd = mctx != nullptr;
+@@ -1807,6 +2025,15 @@ private:
+             slot.callback_on_release = [this](int id_slot) {
+                 n_slot_release++;
+                 queue_tasks.pop_deferred_tasks(id_slot);
++                // the slot still holds the sequence that just finished; write it before the process can exit
++                if (prompt_cache) {
++                    for (auto & cur : slots) {
++                        if (cur.id == id_slot) {
++                            cur.prompt_save(*prompt_cache);
++                            break;
++                        }
++                    }
++                }
+             };
+ 
+             slot.callback_on_reset = [this](const server_slot & slot) {
+@@ -1886,11 +2113,120 @@ private:
+                 prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
+                 prompt_cache->disk->lora       = params_base.lora_adapters;
+             }
++
++            const char * cost_off = getenv("LLAMA_WARM_COST");
++            if (cost_off && cost_off[0] == '0') {
++                prompt_cache->cost.on = false;
++            } else {
++                SRV_INF("%s", "prompt cache restores a state only when that is faster than running it (LLAMA_WARM_COST=0 disables the check)\n");
++            }
++
++            const char * warm_off = getenv("LLAMA_WARM_DISK");
++            if (!(warm_off && warm_off[0] == '0')) {
++                try {
++                    uint64_t id = 14695981039346656037ull;
++                    const std::string path = params_base.model.path;
++                    id = llama_warm_mix_bytes(id, path.data(), path.size());
++                    id = llama_warm_file_id(id, path);
++                    id = llama_warm_forward(id, llama_version(), params_base.n_ubatch,
++                            params_base.rope_freq_base, params_base.rope_freq_scale,
++                            params_base.yarn_ext_factor, params_base.yarn_attn_factor,
++                            params_base.yarn_beta_fast, params_base.yarn_beta_slow,
++                            params_base.yarn_orig_ctx, (int32_t) params_base.rope_scaling_type);
++                    id = llama_warm_mix(id, (uint64_t) llama_model_n_embd(model_tgt));
++                    id = llama_warm_mix(id, (uint64_t) llama_model_n_layer(model_tgt));
++                    id = llama_warm_mix(id, (uint64_t) llama_vocab_n_tokens(llama_model_get_vocab(model_tgt)));
++                    id = llama_warm_mix(id, (uint64_t) llama_n_ctx(ctx_tgt));
++                    id = llama_warm_mix(id, (uint64_t) llama_n_ctx_seq(ctx_tgt));
++                    id = llama_warm_mix(id, (uint64_t) params_base.cache_type_k);
++                    id = llama_warm_mix(id, (uint64_t) params_base.cache_type_v);
+                     if (params_base.cache_type_swa_set) {
+                         id = llama_warm_mix(id, 1);
+                         id = llama_warm_mix(id, (uint64_t) params_base.cache_type_k_swa);
+                         id = llama_warm_mix(id, (uint64_t) params_base.cache_type_v_swa);
+                     }
++                    id = llama_warm_mix(id, (uint64_t) params_base.flash_attn_type);
++                    id = llama_warm_mix(id, params_base.kv_unified ? 1 : 0);
++                    id = llama_warm_mix(id, ctx_dft ? 1 : 0);
++                    if (ctx_dft) {
++                        id = llama_warm_mix(id, (uint64_t) llama_n_ctx(ctx_dft));
++                        id = llama_warm_mix(id, (uint64_t) llama_n_ctx_seq(ctx_dft));
++                        const std::string dpath = params_base.speculative.draft.mparams.path;
++                        id = llama_warm_mix_bytes(id, dpath.data(), dpath.size());
++                        id = llama_warm_file_id(id, dpath);
++                        const int32_t draft_ubatch = params_base.speculative.draft.n_ubatch > 0
++                                ? params_base.speculative.draft.n_ubatch : params_base.n_ubatch;
++                        id = llama_warm_mix(id, (uint64_t) (int64_t) draft_ubatch);
++                    }
++                    // CPU and GPU runs round differently. The key is the offload
++                    // and the devices that actually hold the model.
++                    auto place = [](uint64_t cur, const llama_model * model) {
++                        if (model == nullptr) {
++                            return cur;
++                        }
++                        const uint32_t ngl = model->n_gpu_layers();
++                        if (ngl == 0 || model->devices.empty()) {
++                            const char * cpu = "cpu";
++                            return llama_warm_device(cur, ngl, 0, nullptr, 0, &cpu, 1);
++                        }
++                        std::vector<const char *> names;
++                        names.reserve(model->devices.size() * 3);
++                        for (const llama_device & dev : model->devices) {
++                            names.push_back(dev.is_meta ? "meta" : "dev");
++                            names.push_back(ggml_backend_dev_name(dev.dev));
++                            ggml_backend_dev_props props = {};
++                            ggml_backend_dev_get_props(dev.dev, &props);
++                            names.push_back(props.device_id != nullptr ? props.device_id : "");
++                        }
++                        return llama_warm_device(cur, ngl, (int32_t) model->split_mode(),
++                                model->tensor_split(), (size_t) llama_max_devices(),
++                                names.data(), names.size());
++                    };
++                    id = place(id, model_tgt);
++                    if (model_dft != nullptr) {
++                        id = place(id, model_dft);
++                    }
++                    std::string dev_label = "cpu";
++                    if (model_tgt->n_gpu_layers() > 0) {
++                        dev_label.clear();
++                        for (const llama_device & dev : model_tgt->devices) {
++                            if (!dev_label.empty()) {
++                                dev_label += "+";
++                            }
++                            dev_label += ggml_backend_dev_name(dev.dev);
++                        }
++                        if (dev_label.empty()) {
++                            dev_label = "gpu";
++                        }
++                    }
++                    std::filesystem::path dir = fs_get_cache_directory() / "warm";
++                    const char * warm_dir = getenv("LLAMA_WARM_DIR");
++                    if (warm_dir && warm_dir[0] != '\0') {
++                        dir = warm_dir;
++                    }
++                    prompt_cache->warm = std::make_unique<llama_warm_disk>(dir, id);
++                    SRV_INF("prompt disk cache: %s (%zu prompts, %" PRIu64 " MiB, device %s, LLAMA_WARM_DISK=0 disables)\n",
++                            dir.string().c_str(), prompt_cache->warm->count(), prompt_cache->warm->budget() / (1024 * 1024), dev_label.c_str());
++                } catch (const std::exception & e) {
++                    SRV_WRN("prompt disk cache disabled: %s\n", e.what());
++                }
++            }
++            // PART removal cuts a full attention cache to any prefix. A sliding
++            // window still does, until the state is longer than the window.
++            // Anything else returns only to a mark.
++            int32_t window = 0;
++            if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
++                window = -1;
++            } else if (n_swa > 0) {
++                window = n_swa;
++            }
++            prompt_cache->rewind_window = window;
++            if (prompt_cache->warm) {
++                prompt_cache->warm->set_rewind_window(window);
++            }
++            if (window != 0) {
++                SRV_INF("%s", "prompt cache keeps a shorter state when a longer one cannot return to it\n");
++            }
+         } else {
+             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
+ 
+@@ -1903,6 +2239,9 @@ private:
+         if (params_base.n_ctx_checkpoints > 0) {
+             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
+                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
++            if (prompt_mark_grid > 0) {
++                SRV_INF("prompt mark grid: every %d tokens\n", prompt_mark_grid);
++            }
+         } else {
+             SRV_TRC("%s", "context checkpoints disabled\n");
+         }
+@@ -1940,6 +2279,11 @@ private:
+         queue_tasks.on_update_slots([this]() {
+             update_slots();
+         });
++        if (settle_grid > 0) {
++            queue_tasks.on_idle([this]() {
++                return settle_idle();
++            });
++        }
+         queue_tasks.on_sleeping_state([this](bool sleeping) {
+             handle_sleeping_state(sleeping);
+         });
+@@ -2214,6 +2558,12 @@ private:
+     void update_prompt_cache(server_slot & slot, const server_task & task) {
+         SRV_TRC("%s", "updating prompt cache\n");
+ 
++        // The live sequence is the resume point. A saved copy would replace it
++        // with an older prefix and drop the reply the idle rewrite is building.
++        if (slot.settle_trusted >= 0 && slot.prompt.tokens.get_common_prefix(task.tokens) > 0) {
++            return;
++        }
++
+         const int64_t t_start = ggml_time_us();
+ 
+         slot.prompt_save(*prompt_cache);
+@@ -3078,9 +3428,15 @@ private:
+     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+         const int id_task = slot.task->id;
+ 
++        // A mark grid finer than checkpoint_min_step must not be collapsed by the
++        // "too close" pass, and when the cap fills the marks stay spread across
++        // the prompt instead of keeping only the newest window.
++        const bool spread = prompt_mark_grid > 0 &&
++                (params_base.checkpoint_min_step <= 0 || prompt_mark_grid < params_base.checkpoint_min_step);
++
+         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
+         // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
+-        {
++        if (!spread) {
+             const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
+ 
+             int64_t next = n_tokens_new;
+@@ -3107,13 +3463,30 @@ private:
+         }
+ 
+         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
+-            // make room for the new checkpoint, if needed
+-            const auto & cur = *slot.prompt.checkpoints.front();
++            auto victim = slot.prompt.checkpoints.begin();
++            if (spread && slot.prompt.checkpoints.size() >= 2) {
++                // Drop the earlier mark of the closest pair. Equal gaps shed the
++                // oldest pair first, so the newest mark and a spread of anchors remain.
++                int64_t best_gap = -1;
++                for (auto it = slot.prompt.checkpoints.begin(); std::next(it) != slot.prompt.checkpoints.end(); ++it) {
++                    const int64_t gap = (*std::next(it))->n_tokens - (*it)->n_tokens;
++                    if (best_gap < 0 || gap < best_gap) {
++                        best_gap = gap;
++                        victim = it;
++                    }
++                }
++            }
++            const auto & cur = **victim;
+ 
+-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
++            if (spread) {
++                SLT_TRC(slot, "erasing context checkpoint to spread the mark grid (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
++                        cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
++            } else {
++                SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
++                        cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
++            }
+ 
+-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
++            slot.prompt.checkpoints.erase(victim);
+         }
+ 
+         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
+@@ -4109,6 +4482,74 @@ private:
+         return false;
+     }
+ 
++    // Rewrite one full prompt batch of a finished reply. Returns false when
++    // there is nothing to do yet, so the caller keeps waiting.
++    bool settle_idle() {
++        if (settle_grid < 32) {
++            return false;
++        }
++        for (auto & slot : slots) {
++            if (slot.is_processing()) {
++                return false;
++            }
++        }
++        server_slot * cur = nullptr;
++        for (auto & slot : slots) {
++            if (slot.settle_cell >= 0 && slot.settle_cell < slot.settle_to) {
++                cur = &slot;
++                break;
++            }
++        }
++        if (cur == nullptr || ggml_time_ms() - cur->t_settle_ms < LLAMA_SETTLE_IDLE_MS) {
++            return false;
++        }
++        const int32_t from = cur->settle_cell;
++        const int32_t n    = settle_grid;
++        if (n > batch.n_tokens_alloc || from + n > cur->settle_to || from + n > cur->prompt.n_tokens()) {
++            cur->settle_cell = -1;
++            return false;
++        }
++
++        batch.clear();
++        // seq_pos_min is the sliding-window tail. Cutting at the resume mark
++        // deletes that tail, and the rewrite then attends to a hole.
++        const llama_pos cut = cur->prompt.tokens.pos_next(from);
++        const llama_pos pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), cur->id);
++        if (pos_min < 0 || pos_min >= cut) {
++            SLT_TRC(*cur, "skipping GPU resume at token %d, window starts at %d\n", from, pos_min);
++            cur->settle_cell = -1;
++            return false;
++        }
++        cur->mem.seq_rm(cur->id, cut, -1);
++        for (int32_t i = 0; i < n; i++) {
++            const llama_token tok = cur->prompt.tokens[(size_t) (from + i)];
++            const llama_pos   pos = cur->prompt.tokens.pos_next(from + i);
++            if (!batch.add(cur->id, tok, pos, /* output */ false, /* is_prompt */ true)) {
++                batch.clear();
++                cur->settle_cell = -1;
++                SLT_WRN(*cur, "settle could not queue the batch at token %d\n", from);
++                return false;
++            }
++        }
++        llama_set_embeddings(ctx_tgt, false);
++        batch.render(0, n);
++        const int32_t ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
++        batch.clear();
++        if (ret != 0) {
++            SLT_WRN(*cur, "settle could not rewrite the reply from token %d\n", from);
++            cur->settle_cell = -1;
++            return false;
++        }
++        llama_synchronize(ctx_tgt);
++        cur->settle_cell    = from + n;
++        cur->settle_trusted = cur->settle_cell;
++        SLT_TRC(*cur, "rewrote tokens [%d, %d) as a prompt batch\n", from, from + n);
++        if (cur->settle_cell >= cur->settle_to) {
++            cur->settle_cell = -1;
++        }
++        return true;
++    }
++
+     void update_slots() {
+ #ifdef DEBUG_TIMINGS
+         static int64_t t_prev = 0;
+@@ -4801,6 +5242,15 @@ private:
+                                 n_past = 0;
+                             }
+ 
++                            // Tokens past the last full prompt batch were written one
++                            // at a time. Run them again with the prompt.
++                            if (slot.settle_trusted >= 0) {
++                                n_past = std::min(n_past, (int) slot.settle_trusted);
++                            }
++                            slot.settle_trusted = -1;
++                            slot.settle_cell    = -1;
++                            slot.settle_to      = 0;
++
+                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
+ 
+                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
+@@ -4812,9 +5262,12 @@ private:
+                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
+                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                                 if (pos_min == -1) {
+-                                    SLT_ERR(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
+-                                    GGML_ABORT("pos_min == -1, but n_past > 0 - should not happen: https://github.com/ggml-org/llama.cpp/pull/13833#discussion_r2116181237");
+-                                }
++                                    // No cell remains for this sequence. Reusing n_past would
++                                    // read a cache that is already gone, so run the prompt again.
++                                    SLT_WRN(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d; reprocessing the prompt\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
++                                    n_past   = 0;
++                                    pos_next = 0;
++                                } else {
+ 
+                                 // when the prompt prefix does not match, print the tokens around the mismatch
+                                 // this is useful for debugging prompt caching
+@@ -4888,6 +5341,7 @@ private:
+ 
+                                 pos_next = reuse.pos_next;
+                                 n_past   = reuse.n_past;
++                                }
+                             }
+ 
+                             {
+@@ -5060,6 +5514,8 @@ private:
+ 
+                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+ 
++                    const int32_t n_fill_from = slot.prompt.n_tokens();
++
+                     // add prompt tokens for processing in the current batch
+                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                         // get next token to process
+@@ -5102,6 +5558,17 @@ private:
+                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
++                        // End the batch on a mark. The checkpoint is taken before the
++                        // next decode, so it holds the state after this many tokens.
++                        // Leave the last few tokens to the near-end split below.
++                        if (do_checkpoint && prompt_mark_grid > 0) {
++                            const auto pos = slot.prompt.n_tokens();
++                            const int remain = slot.task->n_tokens() - pos;
++                            if (pos > n_fill_from && pos % prompt_mark_grid == 0 && remain > 4) {
++                                break;
++                            }
++                        }
++
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                             const auto pos = slot.prompt.n_tokens();
+@@ -5139,6 +5606,9 @@ private:
+ 
+                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
+ 
++                    const bool on_mark = prompt_mark_grid > 0 && n_tokens_start > 0 &&
++                            (n_tokens_start % prompt_mark_grid) == 0;
++
+                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+ 
+                     const bool is_user_start = spans.is_user_start(n_tokens_start);
+@@ -5164,8 +5634,9 @@ private:
+                         slot.init_sampler();
+                     } else {
+                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
+-                        // message or we are near the end of the prompt
+-                        if (!is_user_start && !near_prompt_end) {
++                        // message, we are near the end of the prompt, or this batch starts
++                        // on a mark (the previous batch ended on the grid)
++                        if (!is_user_start && !near_prompt_end && !on_mark) {
+                             do_checkpoint = false;
+                         }
+                     }
+@@ -5185,7 +5656,7 @@ private:
+                     // no need to create checkpoints that are too close together, unless it's the last user message
+                     do_checkpoint = do_checkpoint && (
+                             slot.prompt.checkpoints.empty() ||
+-                            is_last_user_message || near_prompt_end ||
++                            is_last_user_message || near_prompt_end || on_mark ||
+                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
+ 
+@@ -5796,6 +6267,9 @@ private:
+         if (n_prompt_queued == 0) {
+             return;
+         }
++        if (prompt_cache) {
++            prompt_cache->cost.note_prefill(n_prompt_queued, ggml_time_us() - t_prompt_start);
++        }
+         metrics.add_prompt(n_prompt_queued, ggml_time_us() - t_prompt_start);
+         n_prompt_queued = 0;
+     }
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+index 1275b8b..c564482 100644
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -1,5 +1,6 @@
+ #include "server-task.h"
+ #include "server-queue.h"
++#include "server-settle.h"
+ 
+ #include "log.h"
+ 
+@@ -82,6 +83,8 @@ void server_queue::defer(server_task && task) {
+     condition_tasks.notify_one();
+ }
+ 
++}
++
+ int server_queue::get_new_id() {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
+     int new_id = id++;
+@@ -350,8 +353,20 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
+                 condition_tasks.notify_all(); // notify wait_until_no_sleep()
+                 break; // process new tasks
+             } else {
++                if (callback_idle) {
++                    lock.unlock();
++                    const bool worked = callback_idle();
++                    lock.lock();
++                    if (!running || !queue_tasks.empty()) {
++                        break;
++                    }
++                    if (worked) {
++                        continue;
++                    }
++                }
+                 // wait for new tasks or timeout for checking sleeping condition
+-                bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
++                const auto wait_time = callback_idle ? std::chrono::milliseconds(LLAMA_SETTLE_IDLE_MS) : max_wait_time;
++                bool res = condition_tasks.wait_for(lock, wait_time, [&]{
+                     return (!queue_tasks.empty() || !running);
+                 });
+                 if (res) {
+diff --git a/tools/server/server-queue.h b/tools/server/server-queue.h
+index 2e3f628..91faf01 100644
+--- a/tools/server/server-queue.h
++++ b/tools/server/server-queue.h
+@@ -45,6 +45,7 @@ private:
+     // callback functions
+     std::function<bool(server_task &&, bool)> callback_new_task;
+     std::function<void(void)>                 callback_update_slots;
++    std::function<bool(void)>                 callback_idle;
+     std::vector<std::function<void(bool)>>    callback_sleeping_state;
+ 
+ public:
+@@ -59,6 +60,7 @@ public:
+     // Add a new task, but defer until one slot is available
+     void defer(server_task && task);
+ 
++
+     // Get the next id for creating a new task
+     int get_new_id();
+ 
+@@ -133,6 +135,12 @@ public:
+         callback_update_slots = std::move(callback);
+     }
+ 
++    // Called while the queue is empty. Return true if a piece of work ran,
++    // so the loop looks for a new task before running another piece.
++    void on_idle(std::function<bool(void)> callback) {
++        callback_idle = std::move(callback);
++    }
++
+     // Register callback for sleeping state change; multiple callbacks are allowed
+     // for example: register order cb0, cb1, cb2
+     // entering sleep: queue.sleeping = true --> cb0(true) --> cb1(true) --> cb2(true)
+diff --git a/tools/server/server-settle.h b/tools/server/server-settle.h
+new file mode 100644
+index 0000000..1a5d6f0
+--- /dev/null
++++ b/tools/server/server-settle.h
+@@ -0,0 +1,68 @@
++#pragma once
++
++// Where a GPU sequence may be resumed.
++//
++// A prompt batch and a decode step do not round the same way. The resume
++// point is the last full batch at or before the end of the prompt. Tokens
++// after that, including the reply, are run again as prompt batches. The CPU
++// keeps the whole sequence. LLAMA_SETTLE=0 leaves that behavior in place.
++
++#include <cstdint>
++
++// Wait this long after a reply before rewriting it, so a request that is
++// already on its way is not held behind the rewrite.
++inline constexpr int32_t LLAMA_SETTLE_IDLE_MS = 250;
++
++// Largest multiple of grid that is <= n_prompt. 0 when the prompt has not
++// filled a batch yet.
++inline int32_t llama_settle_mark(int32_t n_prompt, int32_t grid) {
++    if (grid <= 1 || n_prompt <= 0) {
++        return 0;
++    }
++    return (n_prompt / grid) * grid;
++}
++
++// Largest multiple of grid that is <= n_tokens, and not before mark.
++inline int32_t llama_settle_end(int32_t mark, int32_t n_tokens, int32_t grid) {
++    if (mark < 0) {
++        mark = 0;
++    }
++    if (grid <= 1 || n_tokens <= mark) {
++        return mark;
++    }
++    const int32_t end = (n_tokens / grid) * grid;
++    return end < mark ? mark : end;
++}
++
++#ifdef LLAMA_SETTLE_TEST
++#include <cstdio>
++#include <cstdlib>
++int main() {
++    if (llama_settle_mark(0, 512) != 0 || llama_settle_mark(100, 512) != 0) {
++        std::fputs("a short prompt has no full batch to resume from\n", stderr);
++        return 1;
++    }
++    if (llama_settle_mark(512, 512) != 512 || llama_settle_mark(600, 512) != 512) {
++        std::fputs("the resume point is the last full batch inside the prompt\n", stderr);
++        return 1;
++    }
++    if (llama_settle_end(512, 600, 512) != 512) {
++        std::fputs("a short reply does not finish a batch\n", stderr);
++        return 1;
++    }
++    if (llama_settle_end(512, 2000, 512) != 1536) {
++        std::fputs("the rewrite stops on the last full batch of the sequence\n", stderr);
++        return 1;
++    }
++    if (llama_settle_end(0, 100, 512) != 0 || llama_settle_end(0, 512, 512) != 512) {
++        std::fputs("the first batch ends on the grid\n", stderr);
++        return 1;
++    }
++    if (LLAMA_SETTLE_IDLE_MS != 250) {
++        std::fputs("idle wait is not 250 ms\n", stderr);
++        return 1;
++    }
++    std::puts("settle ok");
++    return 0;
++}
++#endif
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 4c5b980..cbf06ee 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -667,7 +667,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+ 
+         if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+-            SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
++            // Saving it again is a use. The budget drops a prompt that has
++            // been sitting unused, not this one.
++            SRV_TRC("%s", " - prompt is already in the cache, keeping it as the newest\n");
++            states.splice(states.end(), states, it);
+             return nullptr;
+         }
+     }
+@@ -687,13 +690,29 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+         return nullptr;
+     }
+ 
+-    // remove any cached prompts that are fully contained in the current prompt
++    // Drop a shorter prompt only when this one can restore every length it
++    // could. A state that still fits in the window stays, and so does one
++    // whose end is not a mark of the longer prompt.
++    std::vector<int64_t> new_marks;
++    new_marks.reserve(prompt.checkpoints.size());
++    for (const auto & ck : prompt.checkpoints) {
++        new_marks.push_back(ck->n_tokens);
++    }
++    const llama_tokens & new_toks = prompt.tokens.get_tokens();
+     for (auto it = states.begin(); it != states.end();) {
+-        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+-
+-        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+-            SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
+-
++        if (!are_lora_equal(it->prompt.lora, prompt.lora)) {
++            ++it;
++            continue;
++        }
++        std::vector<int64_t> old_marks;
++        old_marks.reserve(it->prompt.checkpoints.size());
++        for (const auto & ck : it->prompt.checkpoints) {
++            old_marks.push_back(ck->n_tokens);
++        }
++        const llama_tokens & old_toks = it->prompt.tokens.get_tokens();
++        if (llama_warm_covers(rewind_window, old_toks.data(), old_toks.size(), old_marks.data(), old_marks.size(),
++                    new_toks.data(), new_toks.size(), new_marks.data(), new_marks.size())) {
++            SRV_TRC(" - removing obsolete cached prompt with length %zu\n", old_toks.size());
+             it = states.erase(it);
+         } else {
+             ++it;
+@@ -703,7 +722,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+     if (limit_size > 0) {
+         // make room before allocating the new vectors to avoid breaching the limit
+         while (!states.empty() && size() + state_size_new > limit_size) {
+-            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
++            SRV_WRN(" - making room for prompt cache entry, removing the least recently used entry (size = %.3f MiB)\n",
+                     states.front().size() / (1024.0 * 1024.0));
+ 
+             pop_oldest();
+@@ -737,6 +756,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+         },
+     });
+ 
++    states.back().prefill_s = cost.token_s;
++
+     return &states.back();
+ }
+ 
+@@ -757,6 +778,16 @@ void server_prompt_cache::pop_oldest() {
+     states.pop_front();
+ }
+ 
++bool server_prompt_cache::contains(const server_prompt & prompt) const {
++    for (const auto & state : states) {
++        const int len = state.prompt.tokens.get_common_prefix(prompt.tokens);
++        if (len == (int) prompt.tokens.size() && are_lora_equal(state.prompt.lora, prompt.lora)) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const {
+     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
+     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
+@@ -770,7 +801,15 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
+ 
+     auto it_best = states.cend();
+ 
+-    // find the most similar cached prompt, that would also preserve the most context
++    // keeping the slot costs nothing; a cache entry has to beat that
++    const int slot_lcp = lcp;
++    double best_gain = 0.0;
++    if (cost.timed() && !is_empty && slot_lcp > 0) {
++        best_gain = (double) slot_lcp * cost.token_s;
++    }
++
++    // find the most similar cached prompt, that would also preserve the most context.
++    // once a prefill has been timed, take the one that saves the most time instead.
+     for (auto it = states.cbegin(); it != states.cend(); ++it) {
+         if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
+             SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
+@@ -784,13 +823,25 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
+ 
+         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
+ 
+-        if (is_better_match(lcp_cur, f_keep_cur, lcp, f_keep_best)) {
+-            f_keep_best = f_keep_cur;
+-            f_sim_best  = f_sim_cur;
+-            lcp         = lcp_cur;
+-
+-            it_best = it;
++        if (cost.timed()) {
++            // The copy cost is in the gain. A long state that shares a short
++            // prefix still wins when restoring it is faster than running those tokens.
++            const double per = it->prefill_s > 0.0 ? it->prefill_s : cost.token_s;
++            const double gain = llama_warm_gain(lcp_cur, per, it->data.size(), cost.restore());
++            if (!(gain > best_gain)) {
++                SRV_TRC("   - prompt with length %7zu, skipping, restore is slower than running %d tokens\n", it->prompt.tokens.size(), lcp_cur);
++                continue;
++            }
++            best_gain = gain;
++        } else if (!is_better_match(lcp_cur, f_keep_cur, lcp, f_keep_best)) {
++            continue;
+         }
++
++        f_keep_best = f_keep_cur;
++        f_sim_best  = f_sim_cur;
++        lcp         = lcp_cur;
++
++        it_best = it;
+     }
+ 
+     if (it_best != states.cend()) {
+@@ -826,11 +877,108 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+         }
+     }
+ 
++    std::optional<llama_warm_pick> disk_pick;
++    double best_gain = 0.0;
++    if (cost.timed()) {
++        if (it_found != states.cend()) {
++            const double per = it_found->prefill_s > 0.0 ? it_found->prefill_s : cost.token_s;
++            best_gain = llama_warm_gain(lcp_best, per, it_found->data.size(), cost.restore());
++        } else {
++            const bool slot_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
++            const int slot_lcp = slot_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
++            if (!slot_empty && slot_lcp > 0) {
++                best_gain = (double) slot_lcp * cost.token_s;
++            }
++        }
++    }
++
++
++    // a disk entry is used only when it keeps more of the cached prompt than the RAM hit
++    if (warm && !tokens_new.has_mtmd && !tokens_new.empty() && lora_get_enabled_ids(lora_new).empty()) {
++        float warm_keep = -1.0f;
++        float warm_sim  = 0.0f;
++        if (it_found != states.cend()) {
++            warm_keep = float(lcp_best) / it_found->prompt.tokens.size();
++            warm_sim  = float(lcp_best) / tokens_new.size();
++        } else {
++            const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
++            const int lcp0 = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
++            warm_keep = is_empty ? -1.0f : float(lcp0) / prompt.tokens.size();
++            warm_sim  = float(lcp0) / tokens_new.size();
++        }
++        const auto & query = tokens_new.get_tokens();
++        if (cost.timed()) {
++            for (const auto & pick : warm->matches(query.data(), query.size())) {
++                const double per = pick.prefill_s > 0.0 ? pick.prefill_s : cost.token_s;
++                const double gain = llama_warm_gain(pick.lcp, per, (size_t) pick.bytes, cost.restore() + cost.load_s);
++                if (gain > best_gain) {
++                    best_gain = gain;
++                    disk_pick = pick;
++                }
++            }
++        } else if (const auto pick = warm->better(query.data(), query.size(), warm_keep, warm_sim)) {
++            disk_pick = pick;
++        }
++        if (disk_pick) {
++            const int64_t t_read = ggml_time_us();
++            auto entry = warm->read(disk_pick->path);
++            cost.note_load((size_t) disk_pick->bytes, ggml_time_us() - t_read);
++            if (!entry || entry->main.empty() || (!entry->drft.empty() && ctx_dft == nullptr) || (entry->drft.empty() && ctx_dft != nullptr)) {
++                if (!entry || entry->main.empty() || (!entry->drft.empty() && ctx_dft == nullptr)) {
++                    warm->drop(disk_pick->path);
++                }
++            } else {
++                const int64_t t_start = ggml_time_us();
++                const size_t n = llama_state_seq_set_data_ext(ctx_tgt, entry->main.data(), entry->main.size(), id_slot, 0);
++                if (n != entry->main.size()) {
++                    SRV_WRN("failed to restore disk state with size %zu\n", entry->main.size());
++                    warm->drop(disk_pick->path);
++                    return false;
++                }
++                if (!entry->drft.empty()) {
++                    const size_t nd = llama_state_seq_set_data_ext(ctx_dft, entry->drft.data(), entry->drft.size(), id_slot, 0);
++                    if (nd != entry->drft.size()) {
++                        SRV_WRN("failed to restore disk draft state with size %zu\n", entry->drft.size());
++                        warm->drop(disk_pick->path);
++                        return false;
++                    }
++                }
++                cost.note_restore(entry->main.size() + entry->drft.size(), ggml_time_us() - t_start);
++
++                std::list<std::shared_ptr<const common_prompt_checkpoint>> ckpts;
++                for (const auto & c : entry->ckpts) {
++                    auto ckpt = std::make_shared<common_prompt_checkpoint>();
++                    ckpt->n_tokens = c.n_tokens;
++                    ckpt->id_task  = c.id_task;
++                    ckpt->pos_min  = c.pos_min;
++                    ckpt->pos_max  = c.pos_max;
++                    ckpt->data_tgt.assign(c.tgt.begin(), c.tgt.end());
++                    ckpt->data_dft.assign(c.dft.begin(), c.dft.end());
++                    ckpt->data_spec = c.spec;
++                    ckpts.push_back(std::move(ckpt));
++                }
++
++                llama_tokens toks(entry->tokens.begin(), entry->tokens.end());
++                prompt = server_prompt {
++                    server_tokens(toks, false),
++                    std::move(ckpts),
++                    lora_new,
++                };
++
++                SRV_DBG("slot %d: prompt disk cache restore, %zu tokens, f_keep = %.3f, took %.2f ms\n",
++                        id_slot, entry->tokens.size(), disk_pick->f_keep, (ggml_time_us() - t_start) / 1000.0);
++                warm->note_used(disk_pick->path);
++                return true;
++            }
++        }
++    }
++
+     // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
+     const auto it_best = states.erase(it_found, it_found);
+ 
+     if (it_best != states.end()) {
+         const int64_t t_start = ggml_time_us();
++        size_t restored = 0;
+ 
+         const bool has_draft_state = !it_best->data.drft.empty();
+         if (has_draft_state != (ctx_dft != nullptr)) {
+@@ -843,6 +991,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+             const auto & data = it_best->data.main;
+ 
+             const size_t size = data.size();
++            restored += size;
+             const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
+             if (n != size) {
+                 SRV_ERR("failed to restore state with size %zu\n", size);
+@@ -856,6 +1005,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+ 
+             if (ctx_dft) {
+                 const size_t size = data.size();
++                restored += size;
+                 const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
+                 if (n != size) {
+                     SRV_WRN("failed to restore state with size %zu\n", size);
+@@ -872,9 +1022,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
+         }
+ 
+-        prompt = std::move(it_best->prompt);
++        // Another slot may resume this prefix while this one is still
++        // generating. The copy stays, and a later trim drops a prompt that
++        // was not resumed.
++        prompt = it_best->prompt.clone();
++        states.splice(states.end(), states, it_best);
+ 
+-        states.erase(it_best);
++        cost.note_restore(restored, ggml_time_us() - t_start);
+ 
+         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
+     }
+@@ -885,7 +1039,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+ void server_prompt_cache::update() {
+     if (limit_size > 0) {
+         while (!states.empty() && size() > limit_size) {
+-            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
++            SRV_WRN(" - cache size limit reached, removing the least recently used entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
+ 
+             pop_oldest();
+         }
+@@ -899,7 +1053,7 @@ void server_prompt_cache::update() {
+ 
+     if (limit_tokens > 0) {
+         while (!states.empty() && n_tokens() > limit_tokens_cur) {
+-            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
++            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing the least recently used entry (size = %.3f MiB)\n",
+                     limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
+ 
+             pop_oldest();
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index 3b905ac..224f867 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -2,6 +2,8 @@
+ 
+ #include "server-common.h"
+ #include "server-task.h"
++#include "server-warm-disk.h"
++#include "server-warm-cost.h"
+ 
+ #include <filesystem>
+ #include <list>
+@@ -80,6 +82,9 @@ struct server_prompt_cache_state {
+     server_prompt prompt;
+     server_prompt_data data;
+ 
++    // seconds per token of the prefill that produced this state, 0 if unknown
++    double prefill_s = 0.0;
++
+     size_t size() const {
+         size_t res = data.size();
+ 
+@@ -87,6 +92,7 @@ struct server_prompt_cache_state {
+             res += ckpt->size();
+         }
+ 
++
+         return res;
+     }
+ };
+@@ -179,6 +185,16 @@ struct server_prompt_cache {
+     // optional, the states that are dropped from the RAM are saved there
+     std::unique_ptr<server_prompt_cache_disk> disk;
+ 
++    // sequence states that survive a restart, empty when LLAMA_WARM_DISK=0
++    std::unique_ptr<llama_warm_disk> warm;
++
++    // skips a restore that would take longer than running the tokens
++    llama_warm_cost cost;
++
++    // 0: any shorter prefix. -1: only a mark. A positive value is the sliding
++    // window, and a state no longer than it can still be cut back.
++    int32_t rewind_window = 0;
++
+     // in bytes, 0 = no limit
+     size_t limit_size = 0;
+ 
+@@ -191,6 +207,8 @@ struct server_prompt_cache {
+ 
+     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+ 
++    bool contains(const server_prompt & prompt) const;
++
+     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
+     // lcp: the common prefix of that state with `tokens_new`
+     // lora_new: the lora config of the new prompt, the states made with another config are skipped
+diff --git a/tools/server/server-warm-cost.h b/tools/server/server-warm-cost.h
+new file mode 100644
+index 0000000..551680e
+--- /dev/null
++++ b/tools/server/server-warm-cost.h
+@@ -0,0 +1,164 @@
++#pragma once
++
++// Whether a cached prompt is worth restoring. Copying a sequence state is not
++// free: a later prompt should save more time than the copy costs. Until a
++// prefill has been timed, every hit is taken. LLAMA_WARM_COST=0 turns the
++// check off.
++
++#include <cstdint>
++#include <cstddef>
++
++// Seconds saved by skipping `hit` tokens, minus the seconds to copy `bytes`.
++// A non-positive token rate means no prefill has been timed yet.
++inline double llama_warm_gain(size_t hit, double seconds_per_token, size_t bytes, double seconds_per_byte) {
++    return (double) hit * seconds_per_token - (double) bytes * seconds_per_byte;
++}
++
++// True when restoring `hit` tokens is faster than running them, or when no
++// prefill has been timed yet. A hit of zero never pays.
++inline bool llama_warm_pays(size_t hit, double seconds_per_token, size_t bytes, double seconds_per_byte) {
++    if (hit == 0) {
++        return false;
++    }
++    if (seconds_per_token <= 0.0) {
++        return true;
++    }
++    return llama_warm_gain(hit, seconds_per_token, bytes, seconds_per_byte) > 0.0;
++}
++
++// True when a later resume of the first `tokens` tokens is expected to save
++// more than copying the state out and back. Until a prefill is timed, keep it.
++inline bool llama_warm_worth(size_t tokens, double seconds_per_token, size_t bytes, double seconds_per_byte) {
++    if (seconds_per_token <= 0.0) {
++        return true;
++    }
++    if (tokens == 0) {
++        return false;
++    }
++    return (double) tokens * seconds_per_token >= 2.0 * (double) bytes * seconds_per_byte;
++}
++
++// Host copy before any restore has been timed: 8 GB/s. Disk read before any
++// read has been timed: 500 MB/s.
++struct llama_warm_cost {
++    static constexpr double k_restore_s = 1.0 / 8e9;
++    static constexpr double k_load_s    = 1.0 / 5e8;
++
++    bool   on        = true;
++    double token_s   = 0.0;
++    double restore_s = 0.0;
++    double load_s    = k_load_s;
++
++    bool timed() const {
++        return on && token_s > 0.0;
++    }
++
++    double restore() const {
++        return restore_s > 0.0 ? restore_s : k_restore_s;
++    }
++
++    bool worth(size_t tokens, size_t bytes) const {
++        if (!on) {
++            return true;
++        }
++        return llama_warm_worth(tokens, token_s, bytes, restore());
++    }
++
++    bool pays(size_t hit, size_t bytes, double extra_s_per_byte) const {
++        if (!on) {
++            return hit > 0;
++        }
++        return llama_warm_pays(hit, token_s, bytes, restore() + extra_s_per_byte);
++    }
++
++    // Latest prefill, seconds per token that was actually run.
++    void note_prefill(uint64_t n_tokens, int64_t microseconds) {
++        if (!on || n_tokens == 0 || microseconds <= 0) {
++            return;
++        }
++        token_s = ((double) microseconds / 1e6) / (double) n_tokens;
++    }
++
++    // Running mean of seconds per byte, first sample replaces the default.
++    void note_restore(size_t bytes, int64_t microseconds) {
++        if (!on || bytes == 0 || microseconds <= 0) {
++            return;
++        }
++        const double measured = ((double) microseconds / 1e6) / (double) bytes;
++        restore_s = restore_s > 0.0 ? 0.5 * (restore_s + measured) : measured;
++    }
++
++    void note_load(size_t bytes, int64_t microseconds) {
++        if (!on || bytes == 0 || microseconds <= 0) {
++            return;
++        }
++        const double measured = ((double) microseconds / 1e6) / (double) bytes;
++        load_s = 0.5 * (load_s + measured);
++    }
++};
++
++#ifdef LLAMA_WARM_COST_TEST
++#include <iostream>
++
++static int warm_cost_fail(const char * msg) {
++    std::cerr << msg << "\n";
++    return 1;
++}
++
++int main() {
++    if (!llama_warm_pays(10, 0.0, 1000000000, 1e-6)) {
++        return warm_cost_fail("untimed hit");
++    }
++    if (llama_warm_pays(0, 0.0, 1, 1e-9)) {
++        return warm_cost_fail("empty hit");
++    }
++    // 100 tokens at 1 ms each, 1000 bytes at 1 ns each: the copy is noise.
++    if (!llama_warm_pays(100, 0.001, 1000, 1e-9)) {
++        return warm_cost_fail("cheap copy");
++    }
++    // 1 token at 1 ms, 1e9 bytes at 10 ns: ten seconds of copying.
++    if (llama_warm_pays(1, 0.001, 1000000000, 1e-8)) {
++        return warm_cost_fail("expensive copy");
++    }
++    if (llama_warm_gain(100, 0.001, 1000, 1e-9) <= llama_warm_gain(10, 0.001, 1000, 1e-9)) {
++        return warm_cost_fail("longer hit saves more");
++    }
++    if (!llama_warm_worth(1000, 0.0, 100000000, 1e-9)) {
++        return warm_cost_fail("untimed keep");
++    }
++    // 1000 * 1e-4 = 0.1; 2 * 1e6 * 1e-9 = 0.002
++    if (!llama_warm_worth(1000, 1e-4, 1000000, 1e-9)) {
++        return warm_cost_fail("worth keeping");
++    }
++    // 10 * 1e-4 = 0.001; 2 * 1e8 * 1e-9 = 0.2
++    if (llama_warm_worth(10, 1e-4, 100000000, 1e-9)) {
++        return warm_cost_fail("not worth keeping");
++    }
++
++    llama_warm_cost cost;
++    if (cost.timed() || !cost.worth(1, 1)) {
++        return warm_cost_fail("default");
++    }
++    cost.note_prefill(1000, 1000000); // 1 ms/token
++    if (!cost.timed() || cost.token_s < 0.0009 || cost.token_s > 0.0011) {
++        return warm_cost_fail("prefill rate");
++    }
++    cost.note_restore(1000, 1000); // 1 us / 1000 bytes = 1e-6 s/byte
++    cost.note_restore(1000, 3000); // average with 3e-6 → 2e-6
++    if (cost.restore() < 1.9e-6 || cost.restore() > 2.1e-6) {
++        return warm_cost_fail("restore average");
++    }
++    const double load_before = cost.load_s;
++    cost.note_load(1000, 1000); // 1e-6 s/byte, slower than the 500 MB/s default
++    if (!(cost.load_s > load_before && cost.load_s < 1e-6)) {
++        return warm_cost_fail("load average");
++    }
++    cost.on = false;
++    if (cost.timed() || !cost.worth(1, 100000000000ull)) {
++        return warm_cost_fail("disabled");
++    }
++
++    std::cout << "warm cost ok\n";
++    return 0;
++}
++#endif
+diff --git a/tools/server/server-warm-cover.h b/tools/server/server-warm-cover.h
+new file mode 100644
+index 0000000..51933fc
+--- /dev/null
++++ b/tools/server/server-warm-cover.h
+@@ -0,0 +1,132 @@
++#pragma once
++
++// Whether a longer cached prompt makes a shorter one redundant.
++// Window 0 rewinds to any shorter length. Window -1 returns only to a saved
++// mark or to its own end. A positive window is a sliding window: a state no
++// longer than it still rewinds, and a longer one has started to overwrite.
++// LLAMA_WARM_COVER_TEST compiles the checks below.
++
++#include <cstddef>
++#include <cstdint>
++
++// Longest length at or before `len` that this entry can restore. `end` is
++// the saved state's length. `marks` are checkpoint lengths.
++inline int64_t llama_warm_reach(bool rewinds, int64_t end, const int64_t * marks, size_t n_marks, int64_t len) {
++    if (len > end) {
++        len = end;
++    }
++    if (len <= 0) {
++        return 0;
++    }
++    if (rewinds || len == end) {
++        return len;
++    }
++    int64_t best = 0;
++    if (marks != nullptr) {
++        for (size_t i = 0; i < n_marks; i++) {
++            if (marks[i] <= len && marks[i] > best) {
++                best = marks[i];
++            }
++        }
++    }
++    return best;
++}
++
++// A state of `n_tokens` can be cut to any shorter length.
++inline bool llama_warm_in_place(int32_t window, size_t n_tokens) {
++    if (window < 0) {
++        return false;
++    }
++    if (window == 0) {
++        return true;
++    }
++    return n_tokens <= (size_t) window;
++}
++
++// True when `neu` starts with `old` and can restore every length `old` can,
++// including `old`'s end. A short state that still rewinds is not covered by
++// a longer one that has wrapped: the short one is the only way back to the
++// lengths in between. An equal-length entry is not covered.
++inline bool llama_warm_covers(
++        int32_t window,
++        const int32_t * old_tokens, size_t old_n,
++        const int64_t * old_marks, size_t old_marks_n,
++        const int32_t * new_tokens, size_t new_n,
++        const int64_t * new_marks, size_t new_marks_n) {
++    if (old_n == 0 || old_n >= new_n || old_tokens == nullptr || new_tokens == nullptr) {
++        return false;
++    }
++    for (size_t i = 0; i < old_n; i++) {
++        if (old_tokens[i] != new_tokens[i]) {
++            return false;
++        }
++    }
++    const bool old_place = llama_warm_in_place(window, old_n);
++    const bool new_place = llama_warm_in_place(window, new_n);
++    if (old_place && !new_place) {
++        return false;
++    }
++    auto reachable = [&](int64_t m) {
++        return llama_warm_reach(new_place, (int64_t) new_n, new_marks, new_marks_n, m) == m;
++    };
++    if (!reachable((int64_t) old_n)) {
++        return false;
++    }
++    if (old_marks != nullptr) {
++        for (size_t i = 0; i < old_marks_n; i++) {
++            if (!reachable(old_marks[i])) {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++#if defined(LLAMA_WARM_COVER_TEST)
++#include <cstdio>
++
++int main() {
++    const int32_t old_t[] = { 1, 2, 3 };
++    const int32_t neu_t[] = { 1, 2, 3, 4, 5 };
++    const int32_t other[] = { 1, 9, 3, 4, 5 };
++    if (!llama_warm_covers(0, old_t, 3, nullptr, 0, neu_t, 5, nullptr, 0)) {
++        return 1;
++    }
++    if (llama_warm_covers(0, old_t, 3, nullptr, 0, other, 5, nullptr, 0)) {
++        return 1;
++    }
++    if (llama_warm_covers(0, old_t, 3, nullptr, 0, old_t, 3, nullptr, 0)) {
++        return 1;
++    }
++    // No mark at token 3, so the shorter state is the only way back there.
++    if (llama_warm_covers(-1, old_t, 3, nullptr, 0, neu_t, 5, nullptr, 0)) {
++        return 1;
++    }
++    const int64_t at_end[] = { 3 };
++    if (!llama_warm_covers(-1, old_t, 3, nullptr, 0, neu_t, 5, at_end, 1)) {
++        return 1;
++    }
++    const int32_t wrapped[] = { 1, 2, 3, 4, 5, 6 };
++    // Three tokens still fit in a window of 4. Six have wrapped, so they
++    // cannot replace the shorter state.
++    if (llama_warm_covers(4, old_t, 3, nullptr, 0, wrapped, 6, nullptr, 0)) {
++        return 1;
++    }
++    if (!llama_warm_covers(8, old_t, 3, nullptr, 0, neu_t, 5, nullptr, 0)) {
++        return 1;
++    }
++    const int64_t old_marks[] = { 2 };
++    const int64_t grid[] = { 2, 4 };
++    const int32_t long_t[] = { 1, 2, 3, 4, 5, 6 };
++    // The new prompt reaches 2 and 4, not the old end at 3.
++    if (llama_warm_covers(-1, old_t, 3, old_marks, 1, long_t, 6, grid, 2)) {
++        return 1;
++    }
++    const int64_t both[] = { 2, 3 };
++    if (!llama_warm_covers(-1, old_t, 3, old_marks, 1, long_t, 6, both, 2)) {
++        return 1;
++    }
++    std::printf("warm cover ok\n");
++    return 0;
++}
++#endif
+diff --git a/tools/server/server-warm-disk.h b/tools/server/server-warm-disk.h
+new file mode 100644
+index 0000000..416f6dd
+--- /dev/null
++++ b/tools/server/server-warm-disk.h
+@@ -0,0 +1,1298 @@
++#pragma once
++
++// Disk copy of a prompt-cache entry. The RAM cache is lost when the process
++// exits; a file written here can restore the same sequence state after a restart.
++// LLAMA_WARM_DISK=0 disables it. Files that belong to another model, context,
++// or device are left unread. CPU and GPU runs round differently, so the key
++// includes the offload and the devices that wrote the state. It also includes
++// the model file's size, modification time and leading megabyte, so a file
++// replaced at the same path starts a new cache. It also includes the release,
++// the physical prompt batch and the RoPE overrides, which change the state
++// a later token continues from. A file also keeps the seconds per token of
++// the prefill that wrote it, so a later ranking uses that speed. Version 2 removes
++// version 1 files: those kept tokens written one at a time, which a GPU resume
++// must not restore. The oldest files in the directory go first once it passes
++// its byte budget, whichever model wrote them. Restoring a file makes it the
++// newest, so a prompt that was just used is not the one the budget drops.
++
++#include "server-warm-cover.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++struct llama_warm_ckpt {
++    int64_t n_tokens = 0;
++    int32_t id_task  = -1;
++    int32_t pos_min  = 0;
++    int32_t pos_max  = 0;
++    std::vector<uint8_t> tgt;
++    std::vector<uint8_t> dft;
++    std::vector<uint8_t> spec;
++};
++
++struct llama_warm_entry {
++    std::vector<int32_t> tokens;
++    std::vector<uint8_t> main;
++    std::vector<uint8_t> drft;
++    std::vector<llama_warm_ckpt> ckpts;
++
++    // Seconds per token of the prefill that wrote this state. 0 when that
++    // prefill was not timed, and the ranking then uses the latest one.
++    double prefill_s = 0;
++};
++
++struct llama_warm_pick {
++    std::filesystem::path path;
++    float    f_keep = 0.0f;
++    float    f_sim  = 0.0f;
++    int      lcp    = 0;
++    uint64_t bytes  = 0;
++    double   prefill_s = 0;
++};
++
++inline uint64_t llama_warm_mix(uint64_t h, uint64_t w) {
++    h ^= w;
++    h *= 0x100000001b3ull;
++    return h;
++}
++
++inline uint64_t llama_warm_mix_bytes(uint64_t h, const void * data, size_t n) {
++    const auto * b = (const unsigned char *) data;
++    for (size_t i = 0; i < n; i++) {
++        h = llama_warm_mix(h, b[i]);
++    }
++    return h;
++}
++
++// The placement that produced a state. n_gpu_layers is how many layers left
++// the CPU (0 is a CPU run). devices are backend names and ids, in order.
++// tensor_split may be null. The same placement mixes to the same key.
++inline uint64_t llama_warm_device(uint64_t id, uint32_t n_gpu_layers, int32_t split_mode,
++        const float * tensor_split, size_t n_split,
++        const char * const * devices, size_t n_devices) {
++    id = llama_warm_mix(id, n_gpu_layers);
++    id = llama_warm_mix(id, (uint64_t) (int64_t) split_mode);
++    id = llama_warm_mix(id, n_split);
++    if (tensor_split != nullptr) {
++        for (size_t i = 0; i < n_split; i++) {
++            uint32_t bits = 0;
++            memcpy(&bits, &tensor_split[i], sizeof(bits));
++            id = llama_warm_mix(id, bits);
++        }
++    }
++    id = llama_warm_mix(id, n_devices);
++    for (size_t i = 0; i < n_devices; i++) {
++        const char * name = devices != nullptr && devices[i] != nullptr ? devices[i] : "";
++        id = llama_warm_mix_bytes(id, name, strlen(name));
++        id = llama_warm_mix(id, 0x1f);
++    }
++    return id;
++}
++
++inline uint64_t llama_warm_mix_f32(uint64_t id, float v) {
++    static_assert(sizeof(float) == sizeof(uint32_t), "float is 32 bits");
++    uint32_t bits = 0;
++    memcpy(&bits, &v, sizeof(bits));
++    return llama_warm_mix(id, bits);
++}
++
++// The release and the settings that change how a prompt is rounded into a
++// state. version may be null. n_ubatch is the physical prompt batch.
++inline uint64_t llama_warm_forward(uint64_t id, const char * version, int32_t n_ubatch,
++        float rope_freq_base, float rope_freq_scale,
++        float yarn_ext_factor, float yarn_attn_factor,
++        float yarn_beta_fast, float yarn_beta_slow,
++        int32_t yarn_orig_ctx, int32_t rope_scaling_type) {
++    if (version == nullptr) {
++        version = "";
++    }
++    id = llama_warm_mix_bytes(id, version, strlen(version));
++    id = llama_warm_mix(id, (uint64_t) (int64_t) n_ubatch);
++    id = llama_warm_mix_f32(id, rope_freq_base);
++    id = llama_warm_mix_f32(id, rope_freq_scale);
++    id = llama_warm_mix_f32(id, yarn_ext_factor);
++    id = llama_warm_mix_f32(id, yarn_attn_factor);
++    id = llama_warm_mix_f32(id, yarn_beta_fast);
++    id = llama_warm_mix_f32(id, yarn_beta_slow);
++    id = llama_warm_mix(id, (uint64_t) (int64_t) yarn_orig_ctx);
++    id = llama_warm_mix(id, (uint64_t) (int64_t) rope_scaling_type);
++    return id;
++}
++
++// Identity of the model file, folded into the cache key. A new file at the
++// same path has a different size, time or leading megabyte and must not
++// resume a state the previous file left behind. A missing file mixes as 0.
++inline uint64_t llama_warm_file_id(uint64_t id, const std::filesystem::path & path) {
++    std::error_code ec;
++    if (path.empty()) {
++        return llama_warm_mix(id, 0);
++    }
++    const auto nbytes = std::filesystem::file_size(path, ec);
++    if (ec) {
++        return llama_warm_mix(id, 0);
++    }
++    id = llama_warm_mix(id, (uint64_t) nbytes);
++    const auto stamp = std::filesystem::last_write_time(path, ec);
++    if (ec) {
++        id = llama_warm_mix(id, 0);
++    } else {
++        id = llama_warm_mix(id, (uint64_t) stamp.time_since_epoch().count());
++    }
++    std::ifstream in(path, std::ios::binary);
++    constexpr size_t k_head = 1u << 20;
++    char buf[4096];
++    size_t left = k_head;
++    while (in && left > 0) {
++        in.read(buf, (std::streamsize) std::min(left, sizeof(buf)));
++        const size_t got = (size_t) in.gcount();
++        if (got == 0) {
++            break;
++        }
++        id = llama_warm_mix_bytes(id, buf, got);
++        left -= got;
++    }
++    return id;
++}
++
++// Oldest files are dropped until the remaining bytes fit. protect is never dropped.
++inline std::vector<size_t> llama_warm_trim(const std::vector<uint64_t> & bytes, const std::vector<int64_t> & mtime, uint64_t budget, size_t protect) {
++    std::vector<size_t> order(bytes.size());
++    for (size_t i = 0; i < order.size(); i++) {
++        order[i] = i;
++    }
++    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
++        if (mtime[a] != mtime[b]) {
++            return mtime[a] < mtime[b];
++        }
++        return a < b;
++    });
++
++    uint64_t sum = 0;
++    for (uint64_t b : bytes) {
++        sum += b;
++    }
++
++    std::vector<size_t> drop;
++    for (size_t i : order) {
++        if (sum <= budget) {
++            break;
++        }
++        if (i == protect) {
++            continue;
++        }
++        drop.push_back(i);
++        sum -= bytes[i];
++    }
++    return drop;
++}
++
++class llama_warm_disk {
++public:
++    static constexpr uint64_t k_budget = 2ull << 30;
++    static constexpr char     k_magic[8] = { 'Z', 'R', 'W', 'A', 'R', 'M', 0, 0 };
++    static constexpr uint64_t k_version = 2;
++    static constexpr uint32_t k_max_tokens = 1u << 20;
++    static constexpr uint32_t k_max_ckpts  = 4096;
++
++    llama_warm_disk(std::filesystem::path dir, uint64_t model_id, uint64_t budget = k_budget)
++        : dir_(std::move(dir)), model_id_(model_id), budget_(budget) {
++        std::filesystem::create_directories(dir_);
++        for (const auto & ent : std::filesystem::directory_iterator(dir_)) {
++            std::error_code ec;
++            if (!ent.is_regular_file(ec)) {
++                continue;
++            }
++            const std::string name = ent.path().filename().string();
++            if (name.size() >= 4 && name.compare(name.size() - 4, 4, ".tmp") == 0) {
++                std::filesystem::remove(ent.path(), ec);
++                continue;
++            }
++            if (name.size() < 6 || name.compare(name.size() - 6, 6, ".zwarm") != 0) {
++                continue;
++            }
++            file_meta meta;
++            const meta_status st = read_meta(ent.path(), meta);
++            if (st == meta_status::bad) {
++                std::filesystem::remove(ent.path(), ec);
++                continue;
++            }
++            if (st == meta_status::ok && meta.model_id == model_id_) {
++                files_.push_back(std::move(meta));
++            }
++        }
++        size_t protect = (size_t) -1;
++        if (!files_.empty()) {
++            protect = 0;
++            for (size_t i = 1; i < files_.size(); i++) {
++                if (files_[i].mtime >= files_[protect].mtime) {
++                    protect = i;
++                }
++            }
++        }
++        trim_files(protect);
++    }
++
++    // The file was restored. Its timestamp becomes now, in the index and on
++    // disk, so a later trim keeps it ahead of files that have not been used.
++    void note_used(const std::filesystem::path & path) {
++        std::error_code ec;
++        std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
++        if (ec) {
++            return;
++        }
++        const int64_t stamp = mtime_of(path);
++        std::lock_guard<std::mutex> g(mu_);
++        for (auto & f : files_) {
++            if (f.path == path) {
++                f.mtime = stamp;
++                return;
++            }
++        }
++    }
++
++    ~llama_warm_disk() {
++        flush();
++    }
++
++    llama_warm_disk(const llama_warm_disk &) = delete;
++    llama_warm_disk & operator=(const llama_warm_disk &) = delete;
++
++    uint64_t budget() const {
++        return budget_;
++    }
++
++    // 0 rewinds to any shorter length, -1 only to a mark, and a positive
++    // value is the sliding window. Set once, before the first store.
++    void set_rewind_window(int32_t window) {
++        rewind_window_ = window;
++    }
++
++    size_t count() const {
++        std::lock_guard<std::mutex> g(mu_);
++        return files_.size();
++    }
++
++    uint64_t bytes() const {
++        std::lock_guard<std::mutex> g(mu_);
++        uint64_t sum = 0;
++        for (const auto & f : files_) {
++            sum += f.file_bytes;
++        }
++        return sum;
++    }
++
++    void flush() {
++        if (writer_.joinable()) {
++            writer_.join();
++        }
++    }
++
++    void store(llama_warm_entry entry) {
++        if (entry.tokens.empty() || entry.tokens.size() > k_max_tokens || entry.main.empty()) {
++            return;
++        }
++        if (entry.ckpts.size() > k_max_ckpts) {
++            return;
++        }
++        uint64_t payload = entry.main.size() + entry.drft.size();
++        for (const auto & c : entry.ckpts) {
++            payload += c.tgt.size() + c.dft.size() + c.spec.size();
++        }
++        if (payload > budget_) {
++            return;
++        }
++        flush();
++        writer_ = std::thread([this, entry = std::move(entry)]() mutable {
++            try {
++                write_entry(entry);
++            } catch (const std::exception & e) {
++                fprintf(stderr, "warm disk: %s\n", e.what());
++            } catch (...) {
++                fprintf(stderr, "warm disk: write failed\n");
++            }
++        });
++    }
++
++    // A cached prompt wins when it keeps a larger fraction of itself than f_keep_best
++    // and covers a larger fraction of the query than f_sim_best. A prompt that would
++    // throw away more than three quarters of its state is ignored, matching the RAM cache.
++    std::optional<llama_warm_pick> better(const int32_t * query, size_t n, float f_keep_best, float f_sim_best) const {
++        if (query == nullptr || n == 0) {
++            return std::nullopt;
++        }
++        std::lock_guard<std::mutex> g(mu_);
++        std::optional<llama_warm_pick> best;
++        for (const auto & f : files_) {
++            size_t lcp = 0;
++            const size_t lim = std::min(n, f.tokens.size());
++            while (lcp < lim && query[lcp] == f.tokens[lcp]) {
++                lcp++;
++            }
++            if (lcp == 0 || f.tokens.empty()) {
++                continue;
++            }
++            const float f_keep = (float) lcp / (float) f.tokens.size();
++            const float f_sim  = (float) lcp / (float) n;
++            if (f_keep < 0.25f) {
++                continue;
++            }
++            if (!(f_keep_best < f_keep && f_sim_best < f_sim)) {
++                continue;
++            }
++            f_keep_best = f_keep;
++            f_sim_best  = f_sim;
++            llama_warm_pick pick;
++            pick.path   = f.path;
++            pick.f_keep = f_keep;
++            pick.f_sim  = f_sim;
++            pick.lcp       = (int) lcp;
++            pick.bytes     = f.file_bytes;
++            pick.prefill_s = f.prefill_s;
++            best = std::move(pick);
++        }
++        return best;
++    }
++
++    // Every cached prompt that shares a prefix. The caller drops a restore
++    // that costs more than running the shared tokens.
++    std::vector<llama_warm_pick> matches(const int32_t * query, size_t n) const {
++        std::vector<llama_warm_pick> out;
++        if (query == nullptr || n == 0) {
++            return out;
++        }
++        std::lock_guard<std::mutex> g(mu_);
++        for (const auto & f : files_) {
++            size_t lcp = 0;
++            const size_t lim = std::min(n, f.tokens.size());
++            while (lcp < lim && query[lcp] == f.tokens[lcp]) {
++                lcp++;
++            }
++            if (lcp == 0 || f.tokens.empty()) {
++                continue;
++            }
++            const float f_keep = (float) lcp / (float) f.tokens.size();
++            llama_warm_pick pick;
++            pick.path   = f.path;
++            pick.f_keep = f_keep;
++            pick.f_sim  = (float) lcp / (float) n;
++            pick.lcp       = (int) lcp;
++            pick.bytes     = f.file_bytes;
++            pick.prefill_s = f.prefill_s;
++            out.push_back(std::move(pick));
++        }
++        return out;
++    }
++
++    std::optional<llama_warm_entry> read(const std::filesystem::path & path) const {
++        try {
++            std::ifstream in(path, std::ios::binary);
++            if (!in) {
++                return std::nullopt;
++            }
++            file_meta meta;
++            if (read_meta_stream(in, meta) != meta_status::ok || meta.model_id != model_id_) {
++                return std::nullopt;
++            }
++            llama_warm_entry entry;
++            entry.tokens = std::move(meta.tokens);
++            if (!read_vec(in, entry.main, meta.main_size) || !read_vec(in, entry.drft, meta.drft_size)) {
++                return std::nullopt;
++            }
++            entry.ckpts.resize(meta.n_ckpt);
++            for (uint32_t i = 0; i < meta.n_ckpt; i++) {
++                auto & c = entry.ckpts[i];
++                uint64_t tgt = 0, dft = 0, spec = 0;
++                if (!read_i64(in, c.n_tokens) || !read_i32(in, c.id_task) || !read_i32(in, c.pos_min) || !read_i32(in, c.pos_max)) {
++                    return std::nullopt;
++                }
++                if (!read_u64(in, tgt) || !read_u64(in, dft) || !read_u64(in, spec)) {
++                    return std::nullopt;
++                }
++                if (!read_vec(in, c.tgt, tgt) || !read_vec(in, c.dft, dft) || !read_vec(in, c.spec, spec)) {
++                    return std::nullopt;
++                }
++            }
++            // A file written without a trailer ends here. ZLOG is the logits
++            // after the last token. ZRAT is the seconds per token of the
++            // prefill that wrote the state. Either may be absent.
++            if (!read_trailer(in, &entry, nullptr)) {
++            return entry;
++        } catch (const std::exception &) {
++            return std::nullopt;
++        }
++    }
++
++    void drop(const std::filesystem::path & path) {
++        std::lock_guard<std::mutex> g(mu_);
++        std::error_code ec;
++        std::filesystem::remove(path, ec);
++        files_.erase(std::remove_if(files_.begin(), files_.end(), [&](const file_meta & f) {
++            return f.path == path;
++        }), files_.end());
++    }
++
++private:
++    enum class meta_status { ok, other, bad };
++
++    struct file_meta {
++        uint64_t model_id = 0;
++        std::vector<int32_t> tokens;
++        uint32_t n_ckpt = 0;
++        // Checkpoint lengths. Empty when the file has none. The saved state
++        // itself is at tokens.size(), which is not repeated here.
++        std::vector<int64_t> marks;
++        uint64_t main_size = 0;
++        uint64_t drft_size = 0;
++        uint64_t file_bytes = 0;
++        int64_t  mtime = 0;
++        double   prefill_s = 0;
++        std::filesystem::path path;
++    };
++
++    // Positioned at the optional trailer. A missing trailer is success.
++    // An unknown tag is left unread by the caller only when this returns
++    // true without consuming a rate: the state is still usable.
++    static bool read_trailer(std::istream & in, llama_warm_entry * entry, double * rate_out) {
++        if (entry != nullptr) {
++            entry->prefill_s = 0;
++        }
++        if (rate_out != nullptr) {
++            *rate_out = 0;
++        }
++        if (in.peek() == std::char_traits<char>::eof()) {
++            return true;
++        }
++        char tag[4];
++        if (!read_raw(in, tag, 4)) {
++            return false;
++        }
++        if (std::memcmp(tag, "ZLOG", 4) == 0) {
++            int32_t n_row = 0;
++            int32_t k_row = 0;
++            uint64_t hash = 0;
++            uint32_t n_f = 0;
++            if (!read_i32(in, n_row) || !read_i32(in, k_row) || !read_u64(in, hash) || !read_u32(in, n_f)) {
++                return false;
++            }
++            if (hash == 0 || n_f == 0 || n_f > k_max_logits) {
++                return false;
++            }
++            if (entry != nullptr && n_row != (int32_t) entry->tokens.size()) {
++                return false;
++            }
++            if (entry != nullptr) {
++                entry->logits.resize(n_f);
++                if (!read_raw(in, entry->logits.data(), (size_t) n_f * sizeof(float))) {
++                    return false;
++                }
++                entry->logits_n    = n_row;
++                entry->logits_k    = k_row;
++                entry->logits_hash = hash;
++            } else if (!in.seekg((std::streamoff) ((size_t) n_f * sizeof(float)), std::ios::cur) || !in) {
++                return false;
++            }
++            if (in.peek() == std::char_traits<char>::eof()) {
++                return true;
++            }
++            if (!read_raw(in, tag, 4)) {
++                return false;
++            }
++        }
++        if (std::memcmp(tag, "ZRAT", 4) == 0) {
++            uint64_t bits = 0;
++            if (!read_u64(in, bits)) {
++                return false;
++            }
++            double rate = 0;
++            memcpy(&rate, &bits, sizeof(rate));
++            if (rate > 0.0 && rate == rate && rate < 1.0e6) {
++                if (entry != nullptr) {
++                    entry->prefill_s = rate;
++                }
++                if (rate_out != nullptr) {
++                    *rate_out = rate;
++                }
++            }
++            return true;
++        }
++        return true;
++    }
++
++    static void write_u64(std::ostream & out, uint64_t v) {
++        unsigned char b[8];
++        for (int i = 0; i < 8; i++) {
++            b[i] = (unsigned char) ((v >> (8 * i)) & 0xff);
++        }
++        out.write((const char *) b, 8);
++    }
++
++    static void write_u32(std::ostream & out, uint32_t v) {
++        unsigned char b[4];
++        for (int i = 0; i < 4; i++) {
++            b[i] = (unsigned char) ((v >> (8 * i)) & 0xff);
++        }
++        out.write((const char *) b, 4);
++    }
++
++    static void write_i32(std::ostream & out, int32_t v) {
++        write_u32(out, (uint32_t) v);
++    }
++
++    static void write_i64(std::ostream & out, int64_t v) {
++        write_u64(out, (uint64_t) v);
++    }
++
++    static bool read_raw(std::istream & in, void * dst, size_t n) {
++        if (n == 0) {
++            return true;
++        }
++        in.read((char *) dst, (std::streamsize) n);
++        return (bool) in;
++    }
++
++    static bool read_u64(std::istream & in, uint64_t & v) {
++        unsigned char b[8];
++        if (!read_raw(in, b, 8)) {
++            return false;
++        }
++        v = 0;
++        for (int i = 0; i < 8; i++) {
++            v |= (uint64_t) b[i] << (8 * i);
++        }
++        return true;
++    }
++
++    static bool read_u32(std::istream & in, uint32_t & v) {
++        unsigned char b[4];
++        if (!read_raw(in, b, 4)) {
++            return false;
++        }
++        v = 0;
++        for (int i = 0; i < 4; i++) {
++            v |= (uint32_t) b[i] << (8 * i);
++        }
++        return true;
++    }
++
++    static bool read_i32(std::istream & in, int32_t & v) {
++        uint32_t u = 0;
++        if (!read_u32(in, u)) {
++            return false;
++        }
++        v = (int32_t) u;
++        return true;
++    }
++
++    static bool read_i64(std::istream & in, int64_t & v) {
++        uint64_t u = 0;
++        if (!read_u64(in, u)) {
++            return false;
++        }
++        v = (int64_t) u;
++        return true;
++    }
++
++    static bool read_vec(std::istream & in, std::vector<uint8_t> & dst, uint64_t n) {
++        if (n > (uint64_t) SIZE_MAX) {
++            return false;
++        }
++        dst.resize((size_t) n);
++        return read_raw(in, dst.data(), (size_t) n);
++    }
++
++    static uint64_t hash_tokens(uint64_t model, const std::vector<int32_t> & tokens) {
++        uint64_t h = model;
++        for (size_t i = 0; i < tokens.size(); i++) {
++            h = llama_warm_mix(h, (uint64_t) (uint32_t) tokens[i] + (uint64_t) i * 0x9e3779b97f4a7c15ull);
++        }
++        return h;
++    }
++
++    static int64_t mtime_of(const std::filesystem::path & path) {
++        std::error_code ec;
++        const auto t = std::filesystem::last_write_time(path, ec);
++        if (ec) {
++            return 0;
++        }
++        return (int64_t) t.time_since_epoch().count();
++    }
++
++    meta_status read_meta_stream(std::istream & in, file_meta & meta) const {
++        char magic[8];
++        if (!read_raw(in, magic, 8)) {
++            return meta_status::bad;
++        }
++        if (std::memcmp(magic, k_magic, 8) != 0) {
++            return meta_status::other;
++        }
++        uint64_t version = 0;
++        if (!read_u64(in, version)) {
++            return meta_status::bad;
++        }
++        if (version != k_version) {
++            return meta_status::bad;
++        }
++        if (!read_u64(in, meta.model_id)) {
++            return meta_status::bad;
++        }
++        uint32_t n_tokens = 0;
++        if (!read_u32(in, n_tokens) || n_tokens > k_max_tokens) {
++            return meta_status::bad;
++        }
++        meta.tokens.resize(n_tokens);
++        for (uint32_t i = 0; i < n_tokens; i++) {
++            if (!read_i32(in, meta.tokens[i])) {
++                return meta_status::bad;
++            }
++        }
++        if (!read_u32(in, meta.n_ckpt) || meta.n_ckpt > k_max_ckpts) {
++            return meta_status::bad;
++        }
++        if (!read_u64(in, meta.main_size) || !read_u64(in, meta.drft_size)) {
++            return meta_status::bad;
++        }
++        if (meta.main_size > budget_ || meta.drft_size > budget_) {
++            return meta_status::bad;
++        }
++        return meta_status::ok;
++    }
++
++    // Checkpoint lengths, after read_meta_stream. The state bytes stay unread:
++    // read() continues from there. A bad file returns false.
++    bool read_marks(std::istream & in, file_meta & meta) const {
++        if (!in.seekg((std::streamoff) (meta.main_size + meta.drft_size), std::ios::cur) || !in) {
++            return false;
++        }
++        meta.marks.clear();
++        meta.marks.reserve(meta.n_ckpt);
++        for (uint32_t i = 0; i < meta.n_ckpt; i++) {
++            int64_t n_tok = 0;
++            int32_t id_task = 0;
++            int32_t pos_min = 0;
++            int32_t pos_max = 0;
++            uint64_t n_tgt = 0;
++            uint64_t n_dft = 0;
++            uint64_t n_spec = 0;
++            if (!read_i64(in, n_tok) || !read_i32(in, id_task) || !read_i32(in, pos_min) || !read_i32(in, pos_max) ||
++                    !read_u64(in, n_tgt) || !read_u64(in, n_dft) || !read_u64(in, n_spec)) {
++                return false;
++            }
++            if (n_tgt > budget_ || n_dft > budget_ || n_spec > budget_) {
++                return false;
++            }
++            meta.marks.push_back(n_tok);
++            const uint64_t skip = n_tgt + n_dft + n_spec;
++            if (skip > 0 && (!in.seekg((std::streamoff) skip, std::ios::cur) || !in)) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    meta_status read_meta(const std::filesystem::path & path, file_meta & meta) const {
++        std::ifstream in(path, std::ios::binary);
++        if (!in) {
++            return meta_status::bad;
++        }
++        const meta_status st = read_meta_stream(in, meta);
++        if (st != meta_status::ok) {
++            return st;
++        }
++        if (!read_marks(in, meta)) {
++            return meta_status::bad;
++        }
++        double rate = 0;
++        if (!read_trailer(in, nullptr, &rate)) {
++            return meta_status::bad;
++        }
++        meta.prefill_s = rate;
++        std::error_code ec;
++        meta.file_bytes = (uint64_t) std::filesystem::file_size(path, ec);
++        if (ec) {
++            return meta_status::bad;
++        }
++        meta.mtime = mtime_of(path);
++        meta.path  = path;
++        return meta_status::ok;
++    }
++
++    void write_entry(const llama_warm_entry & entry) {
++        const uint64_t h = hash_tokens(model_id_, entry.tokens);
++        char name[32];
++        snprintf(name, sizeof(name), "%016llx.zwarm", (unsigned long long) h);
++        const std::filesystem::path dst = dir_ / name;
++        const std::filesystem::path tmp = dir_ / (std::string(name) + ".tmp");
++
++        {
++            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
++            if (!out) {
++                throw std::runtime_error("failed to create " + tmp.string());
++            }
++            out.write(k_magic, 8);
++            write_u64(out, k_version);
++            write_u64(out, model_id_);
++            write_u32(out, (uint32_t) entry.tokens.size());
++            for (int32_t t : entry.tokens) {
++                write_i32(out, t);
++            }
++            write_u32(out, (uint32_t) entry.ckpts.size());
++            write_u64(out, entry.main.size());
++            write_u64(out, entry.drft.size());
++            if (!entry.main.empty()) {
++                out.write((const char *) entry.main.data(), (std::streamsize) entry.main.size());
++            }
++            if (!entry.drft.empty()) {
++                out.write((const char *) entry.drft.data(), (std::streamsize) entry.drft.size());
++            }
++            for (const auto & c : entry.ckpts) {
++                write_i64(out, c.n_tokens);
++                write_i32(out, c.id_task);
++                write_i32(out, c.pos_min);
++                write_i32(out, c.pos_max);
++                write_u64(out, c.tgt.size());
++                write_u64(out, c.dft.size());
++                write_u64(out, c.spec.size());
++                if (!c.tgt.empty()) {
++                    out.write((const char *) c.tgt.data(), (std::streamsize) c.tgt.size());
++                }
++                if (!c.dft.empty()) {
++                    out.write((const char *) c.dft.data(), (std::streamsize) c.dft.size());
++                }
++                if (!c.spec.empty()) {
++                    out.write((const char *) c.spec.data(), (std::streamsize) c.spec.size());
++                }
++            }
++            if (entry.prefill_s > 0.0 && entry.prefill_s == entry.prefill_s && entry.prefill_s < 1.0e6) {
++                out.write("ZRAT", 4);
++                uint64_t bits = 0;
++                memcpy(&bits, &entry.prefill_s, sizeof(bits));
++                write_u64(out, bits);
++            }
++            if (!out) {
++                std::error_code ec;
++                std::filesystem::remove(tmp, ec);
++                throw std::runtime_error("failed to write " + tmp.string());
++            }
++        }
++
++        std::error_code ec;
++        std::filesystem::rename(tmp, dst, ec);
++        if (ec) {
++            std::filesystem::remove(dst, ec);
++            std::filesystem::rename(tmp, dst, ec);
++            if (ec) {
++                std::filesystem::remove(tmp, ec);
++                throw std::runtime_error("failed to rename " + tmp.string());
++            }
++        }
++
++        file_meta meta;
++        if (read_meta(dst, meta) != meta_status::ok) {
++            std::filesystem::remove(dst, ec);
++            throw std::runtime_error("failed to read back " + dst.string());
++        }
++
++        std::vector<int64_t> new_marks;
++        new_marks.reserve(entry.ckpts.size());
++        for (const auto & c : entry.ckpts) {
++            new_marks.push_back(c.n_tokens);
++        }
++
++        std::lock_guard<std::mutex> g(mu_);
++        std::vector<std::filesystem::path> dead;
++        for (auto it = files_.begin(); it != files_.end(); ) {
++            const bool covered = llama_warm_covers(
++                    rewind_window_,
++                    it->tokens.data(), it->tokens.size(), it->marks.data(), it->marks.size(),
++                    entry.tokens.data(), entry.tokens.size(), new_marks.data(), new_marks.size());
++            if (it->path == dst || covered) {
++                if (it->path != dst) {
++                    dead.push_back(it->path);
++                }
++                it = files_.erase(it);
++            } else {
++                ++it;
++            }
++        }
++        for (const auto & p : dead) {
++            std::filesystem::remove(p, ec);
++        }
++        files_.push_back(std::move(meta));
++        trim_files(files_.size() - 1);
++    }
++
++    // Caller holds mu_, or is the constructor before the object is shared.
++    // Files of other models count toward the same budget. A file newer than
++    // the one protect names is left in place: that is the state just written
++    // or the newest one this model can still resume.
++    void trim_files(size_t protect) {
++        std::vector<uint64_t> sizes;
++        std::vector<int64_t>  times;
++        std::vector<std::filesystem::path> extras;
++        sizes.reserve(files_.size());
++        times.reserve(files_.size());
++        for (const auto & f : files_) {
++            sizes.push_back(f.file_bytes);
++            times.push_back(f.mtime);
++        }
++        std::error_code ec;
++        for (const auto & ent : std::filesystem::directory_iterator(dir_, ec)) {
++            if (ec || !ent.is_regular_file(ec)) {
++                continue;
++            }
++            const std::string name = ent.path().filename().string();
++            if (name.size() < 6 || name.compare(name.size() - 6, 6, ".zwarm") != 0) {
++                continue;
++            }
++            bool known = false;
++            for (const auto & f : files_) {
++                if (f.path == ent.path()) {
++                    known = true;
++                    break;
++                }
++            }
++            if (known) {
++                continue;
++            }
++            const uint64_t bytes = (uint64_t) std::filesystem::file_size(ent.path(), ec);
++            if (ec) {
++                continue;
++            }
++            extras.push_back(ent.path());
++            sizes.push_back(bytes);
++            times.push_back(mtime_of(ent.path()));
++        }
++        std::vector<size_t> drop = llama_warm_trim(sizes, times, budget_, protect);
++        if (protect < times.size()) {
++            const int64_t keep_mtime = times[protect];
++            drop.erase(std::remove_if(drop.begin(), drop.end(), [&](size_t i) {
++                return i != protect && times[i] > keep_mtime;
++            }), drop.end());
++        }
++        std::vector<char> gone(files_.size(), 0);
++        for (size_t i : drop) {
++            if (i < files_.size()) {
++                gone[i] = 1;
++                std::filesystem::remove(files_[i].path, ec);
++            } else {
++                std::filesystem::remove(extras[i - files_.size()], ec);
++            }
++        }
++        std::vector<file_meta> keep;
++        keep.reserve(files_.size());
++        for (size_t i = 0; i < files_.size(); i++) {
++            if (!gone[i]) {
++                keep.push_back(std::move(files_[i]));
++            }
++        }
++        files_.swap(keep);
++    }
++
++    std::filesystem::path dir_;
++    uint64_t model_id_ = 0;
++    uint64_t budget_ = k_budget;
++    int32_t rewind_window_ = 0;
++    mutable std::mutex mu_;
++    std::vector<file_meta> files_;
++    std::thread writer_;
++};
++
++#ifdef LLAMA_WARM_DISK_TEST
++#include <chrono>
++#include <iostream>
++
++static int warm_fail(const char * msg) {
++    std::cerr << msg << "\n";
++    return 1;
++}
++
++int main() {
++    {
++        const uint64_t base = 42;
++        const char * cpu[] = { "cpu" };
++        const char * metal[] = { "Metal", "0" };
++        const uint64_t cpu_id = llama_warm_device(base, 0, 0, nullptr, 0, cpu, 1);
++        if (cpu_id != llama_warm_device(base, 0, 0, nullptr, 0, cpu, 1)) {
++            return warm_fail("device id stable");
++        }
++        const uint64_t metal_id = llama_warm_device(base, 33, 1, nullptr, 0, metal, 2);
++        if (cpu_id == metal_id) {
++            return warm_fail("cpu and metal share a cache");
++        }
++        if (metal_id == llama_warm_device(base, 10, 1, nullptr, 0, metal, 2)) {
++            return warm_fail("layer count is part of the device");
++        }
++        float even = 0.0f;
++        float front = 0.5f;
++        if (llama_warm_device(base, 33, 1, &even, 1, metal, 2) ==
++                llama_warm_device(base, 33, 1, &front, 1, metal, 2)) {
++            return warm_fail("tensor split is part of the device");
++        }
++    }
++    {
++        const std::filesystem::path files = "/tmp/llama-warm-file-id";
++        std::filesystem::remove_all(files);
++        std::filesystem::create_directories(files);
++        const std::filesystem::path one = files / "model-a.bin";
++        const std::filesystem::path two = files / "model-b.bin";
++        const std::filesystem::path copy = files / "model-a-copy.bin";
++        {
++            std::ofstream out(one, std::ios::binary);
++            out << "weights-a";
++        }
++        {
++            std::ofstream out(two, std::ios::binary);
++            out << "weights-b";
++        }
++        const auto stamp = std::filesystem::last_write_time(one);
++        std::filesystem::last_write_time(two, stamp);
++        const uint64_t id_a = llama_warm_file_id(7, one);
++        if (id_a != llama_warm_file_id(7, one)) {
++            return warm_fail("file id stable");
++        }
++        if (id_a == llama_warm_file_id(7, two)) {
++            return warm_fail("replaced file shares a cache");
++        }
++        std::filesystem::copy_file(one, copy);
++        std::filesystem::last_write_time(copy, stamp);
++        if (llama_warm_file_id(7, copy) != id_a) {
++            return warm_fail("same file bytes share a cache");
++        }
++        std::filesystem::last_write_time(one, stamp - std::chrono::hours(1));
++        if (llama_warm_file_id(7, one) == id_a) {
++            return warm_fail("file mtime is part of the key");
++        }
++        if (llama_warm_file_id(7, files / "missing.bin") != llama_warm_mix(7, 0)) {
++            return warm_fail("missing file");
++        }
++        std::filesystem::remove_all(files);
++    }
++    {
++        const uint64_t same = llama_warm_forward(7, "b12557", 512, 0.0f, 0.0f, -1.0f, -1.0f, -1.0f, -1.0f, 0, 0);
++        if (same != llama_warm_forward(7, "b12557", 512, 0.0f, 0.0f, -1.0f, -1.0f, -1.0f, -1.0f, 0, 0)) {
++            return warm_fail("forward id stable");
++        }
++        if (same == llama_warm_forward(7, "b12558", 512, 0.0f, 0.0f, -1.0f, -1.0f, -1.0f, -1.0f, 0, 0)) {
++            return warm_fail("release shares a cache");
++        }
++        if (same == llama_warm_forward(7, "b12557", 256, 0.0f, 0.0f, -1.0f, -1.0f, -1.0f, -1.0f, 0, 0)) {
++            return warm_fail("prompt batch shares a cache");
++        }
++        if (same == llama_warm_forward(7, "b12557", 512, 0.0f, 0.5f, -1.0f, -1.0f, -1.0f, -1.0f, 0, 0)) {
++            return warm_fail("rope scale shares a cache");
++        }
++    }
++    {
++        const std::vector<uint64_t> bytes = { 100, 100, 100 };
++        const std::vector<int64_t>  mtime = { 1, 2, 3 };
++        const auto drop = llama_warm_trim(bytes, mtime, 250, (size_t) -1);
++        if (drop.size() != 1 || drop[0] != 0) {
++            return warm_fail("trim oldest");
++        }
++        const auto kept = llama_warm_trim(bytes, mtime, 250, 0);
++        if (kept.size() != 1 || kept[0] != 1) {
++            return warm_fail("trim protects");
++        }
++        if (!llama_warm_trim(bytes, mtime, 1000, (size_t) -1).empty()) {
++            return warm_fail("trim under budget");
++        }
++    }
++
++    const std::filesystem::path dir = "/tmp/llama-warm-disk-test";
++    std::filesystem::remove_all(dir);
++
++    llama_warm_entry ent;
++    ent.tokens = { 1, 2, 3, 4 };
++    ent.main   = { 9, 8, 7 };
++    ent.drft   = { 4 };
++    llama_warm_ckpt ck;
++    ck.n_tokens = 4;
++    ck.id_task  = 3;
++    ck.pos_min  = 0;
++    ck.pos_max  = 3;
++    ck.tgt      = { 1, 1 };
++    ck.spec     = { 5 };
++    ent.ckpts.push_back(ck);
++
++    {
++        llama_warm_disk disk(dir, 42, 100000);
++        disk.store(ent);
++        disk.flush();
++        if (disk.count() != 1) {
++            return warm_fail("store count");
++        }
++    }
++
++    {
++        llama_warm_disk disk(dir, 42, 100000);
++        if (disk.count() != 1) {
++            return warm_fail("reopen count");
++        }
++        const int32_t query[] = { 1, 2, 3, 4, 5 };
++        const auto pick = disk.better(query, 5, 0.0f, 0.0f);
++        if (!pick || pick->lcp != 4) {
++            return warm_fail("better");
++        }
++        const auto got = disk.read(pick->path);
++        if (!got || got->tokens != ent.tokens || got->main != ent.main || got->drft != ent.drft) {
++            return warm_fail("roundtrip");
++        }
++        if (got->ckpts.size() != 1 || got->ckpts[0].n_tokens != 4 || got->ckpts[0].id_task != 3 || got->ckpts[0].tgt != ck.tgt || got->ckpts[0].spec != ck.spec) {
++            return warm_fail("checkpoint");
++        }
++        if (!got->logits.empty() || got->logits_hash != 0 || got->prefill_s != 0.0) {
++        const int32_t shortq[] = { 1 };
++        llama_warm_entry long_ent = ent;
++        long_ent.tokens = { 1, 2, 3, 4, 5, 6, 7, 8 };
++        disk.store(long_ent);
++        disk.flush();
++        if (disk.better(shortq, 1, 0.0f, 0.0f)) {
++            return warm_fail("f_keep");
++        }
++    }
++
++    {
++        llama_warm_disk other(dir, 99, 100000);
++        if (other.count() != 0) {
++            return warm_fail("other model");
++        }
++    }
++
++    {
++        std::filesystem::remove_all(dir);
++        llama_warm_disk disk(dir, 42, 100000);
++        llama_warm_entry a;
++        a.tokens = { 1, 2, 3 };
++        a.main   = { 1 };
++        llama_warm_entry b = a;
++        b.tokens = { 1, 2, 3, 4 };
++        disk.store(a);
++        disk.flush();
++        disk.store(b);
++        disk.flush();
++        if (disk.count() != 1) {
++            return warm_fail("prefix drop count");
++        }
++        const int32_t q[] = { 1, 2, 3, 4 };
++        const auto pick = disk.better(q, 4, -1.0f, -1.0f);
++        const auto got = pick ? disk.read(pick->path) : std::nullopt;
++        if (!got || got->tokens != b.tokens) {
++            return warm_fail("prefix drop tokens");
++        }
++    }
++
++    {
++        std::filesystem::remove_all(dir);
++        llama_warm_disk disk(dir, 42, 100000);
++        disk.set_rewind_window(-1);
++        llama_warm_entry a;
++        a.tokens = { 1, 2, 3 };
++        a.main   = { 1 };
++        llama_warm_entry b = a;
++        b.tokens = { 1, 2, 3, 4, 5, 6 };
++        disk.store(a);
++        disk.flush();
++        disk.store(b);
++        disk.flush();
++        if (disk.count() != 2) {
++            return warm_fail("mark keep count");
++        }
++        llama_warm_ckpt at;
++        at.n_tokens = 3;
++        b.ckpts.push_back(at);
++        disk.store(b);
++        disk.flush();
++        if (disk.count() != 1) {
++            return warm_fail("mark drop count");
++        }
++    }
++
++    {
++        std::filesystem::remove_all(dir);
++        llama_warm_disk disk(dir, 42, 100000);
++        disk.set_rewind_window(4);
++        llama_warm_entry a;
++        a.tokens = { 1, 2, 3 };
++        a.main   = { 1 };
++        llama_warm_entry b = a;
++        b.tokens = { 1, 2, 3, 4, 5, 6 };
++        disk.store(a);
++        disk.flush();
++        disk.store(b);
++        disk.flush();
++        if (disk.count() != 2) {
++            return warm_fail("window keep count");
++        }
++        disk.set_rewind_window(8);
++        llama_warm_entry c = a;
++        c.tokens = { 1, 2, 3, 4, 5 };
++        disk.store(c);
++        disk.flush();
++        // a and c both fit in the window, so c replaces a. b has wrapped.
++        if (disk.count() != 2) {
++            return warm_fail("window drop count");
++        }
++    }
++
++        row.prefill_s = 0.012;
++        if (!got || got->main != row.main || got->logits != row.logits || got->logits_n != 4 || got->logits_k != -1 || got->logits_hash != 0x1234 || got->prefill_s != 0.012) {
++        if (!pick || pick->prefill_s != 0.012) {
++            return warm_fail("prefill rate indexed");
++        }
++    {
++        std::filesystem::remove_all(dir);
++        llama_warm_disk disk(dir, 42, 100000);
++        llama_warm_entry long_row;
++        long_row.tokens = { 1, 2, 3, 4, 5, 6, 7, 8 };
++        long_row.main   = { 1, 2, 3, 4 };
++        disk.store(long_row);
++        disk.flush();
++        const int32_t one[] = { 1, 9 };
++        const auto few = disk.matches(one, 2);
++        if (few.size() != 1 || few[0].lcp != 1 || !(few[0].f_keep < 0.25f)) {
++            return warm_fail("short prefix is a candidate");
++        }
++        if (disk.better(one, 2, 0.0f, 0.0f)) {
++            return warm_fail("untimed short prefix");
++        }
++    }
++
++    uint64_t one = 0;
++    {
++        std::filesystem::remove_all(dir);
++        llama_warm_disk disk(dir, 7, 100000);
++        llama_warm_entry a;
++        a.tokens = { 8 };
++        a.main   = { 1, 2, 3, 4 };
++        disk.store(a);
++        disk.flush();
++        one = disk.bytes();
++        if (one == 0 || disk.count() != 1) {
++            return warm_fail("budget seed");
++        }
++    }
++    {
++        llama_warm_disk disk(dir, 7, one);
++        llama_warm_entry b;
++        b.tokens = { 9 };
++        b.main   = { 1, 2, 3, 4 };
++        disk.store(b);
++        disk.flush();
++        if (disk.count() != 1) {
++            return warm_fail("budget trim");
++        }
++        const int32_t oldq[] = { 8 };
++        const int32_t newq[] = { 9 };
++        if (disk.better(oldq, 1, -1.0f, -1.0f)) {
++            return warm_fail("budget kept old");
++        }
++        if (!disk.better(newq, 1, -1.0f, -1.0f)) {
++            return warm_fail("budget kept new");
++        }
++    }
++
++    {
++        std::filesystem::remove_all(dir);
++        std::filesystem::path older;
++        std::filesystem::path newer;
++        uint64_t one_file = 0;
++        {
++            llama_warm_disk disk(dir, 42, 100000);
++            llama_warm_entry a;
++            a.tokens = { 1 };
++            a.main   = { 1, 2, 3, 4 };
++            llama_warm_entry b;
++            b.tokens = { 2 };
++            b.main   = { 1, 2, 3, 4 };
++            disk.store(a);
++            disk.flush();
++            disk.store(b);
++            disk.flush();
++            const int32_t qa[] = { 1 };
++            const int32_t qb[] = { 2 };
++            const auto pa = disk.better(qa, 1, -1.0f, -1.0f);
++            const auto pb = disk.better(qb, 1, -1.0f, -1.0f);
++            if (!pa || !pb) {
++                return warm_fail("used paths");
++            }
++            older = pb->path;
++            newer = pa->path;
++            disk.note_used(newer);
++            const auto written = std::filesystem::last_write_time(older);
++            std::filesystem::last_write_time(older, written - std::chrono::hours(1));
++            one_file = (uint64_t) std::filesystem::file_size(newer);
++        }
++        {
++            llama_warm_disk disk(dir, 42, one_file);
++            if (disk.count() != 1) {
++                return warm_fail("used trim count");
++            }
++            const int32_t qa[] = { 1 };
++            const int32_t qb[] = { 2 };
++            if (!disk.better(qa, 1, -1.0f, -1.0f) || disk.better(qb, 1, -1.0f, -1.0f)) {
++                return warm_fail("used file kept");
++            }
++        }
++    }
++
++    {
++        std::filesystem::remove_all(dir);
++        uint64_t one_file = 0;
++        {
++            llama_warm_disk first(dir, 42, 100000);
++            llama_warm_entry a;
++            a.tokens = { 3 };
++            a.main   = { 1, 2, 3, 4 };
++            first.store(a);
++            first.flush();
++        }
++        {
++            llama_warm_disk second(dir, 99, 100000);
++            llama_warm_entry b;
++            b.tokens = { 4 };
++            b.main   = { 1, 2, 3, 4 };
++            second.store(b);
++            second.flush();
++            const int32_t q[] = { 4 };
++            const auto pick = second.better(q, 1, -1.0f, -1.0f);
++            if (!pick) {
++                return warm_fail("other model path");
++            }
++            one_file = (uint64_t) std::filesystem::file_size(pick->path);
++            for (const auto & ent : std::filesystem::directory_iterator(dir)) {
++                if (ent.path() == pick->path) {
++                    continue;
++                }
++                const auto written = std::filesystem::last_write_time(ent.path());
++                std::filesystem::last_write_time(ent.path(), written - std::chrono::hours(1));
++            }
++        }
++        {
++            llama_warm_disk disk(dir, 99, one_file);
++            if (disk.count() != 1) {
++                return warm_fail("directory trim kept");
++            }
++        }
++        {
++            llama_warm_disk disk(dir, 42, 100000);
++            if (disk.count() != 0) {
++                return warm_fail("directory trim dropped other");
++            }
++        }
++    }
++
++    std::filesystem::remove_all(dir);
++    std::cout << "warm disk ok\n";
++    return 0;
++}
++#endif

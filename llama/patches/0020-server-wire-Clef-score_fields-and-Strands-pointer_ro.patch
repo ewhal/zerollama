@@ -1,0 +1,413 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zerollama <dev@zerollama.local>
+Date: Fri, 1 Jan 2027 20:40:02 +1000
+Subject: [PATCH] server: wire Clef score_fields and Strands pointer_rows
+
+Topic-squashed from b13665 quilt commits: 0118, 0121, 0138
+---
+ common/common.cpp               |   3 +-
+ common/common.h                 |   1 +
+ include/llama.h                 |   1 +
+ src/llama-context.cpp           |   1 +
+ tools/server/CMakeLists.txt     |  15 +++
+ tools/server/server-context.cpp | 167 ++++++++++++++++++++++++++++++--
+ tools/server/server-task.cpp    |   3 +
+ tools/server/server-task.h      |   3 +
+ 8 files changed, 187 insertions(+), 7 deletions(-)
+
+diff --git a/common/common.cpp b/common/common.cpp
+index 4aa05a8..4aa9617 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1195,6 +1195,7 @@ static const std::map<common_decision_type, std::string> COMMON_DECISION_TYPE_NA
+     { COMMON_DECISION_TYPE_NIMBLE,         "nimble"        },
+     { COMMON_DECISION_TYPE_LAYA,           "laya"          },
+     { COMMON_DECISION_TYPE_CLEF,           "clef"          },
++    { COMMON_DECISION_TYPE_STRANDS,        "strands"       },
+     { COMMON_DECISION_TYPE_PPLX_DECIDER,   "pplx-decider"  },
+     { COMMON_DECISION_TYPE_VLLM_DECISION2, "vllm-decision2" },
+     { COMMON_DECISION_TYPE_VLLM_D3,        "vllm-d3"        },
+@@ -1818,10 +1819,10 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+     // minicpm-ocr-jev reads its class scores from the pooled output, the pooling type is the one of the GGUF
+     if (decision_type == COMMON_DECISION_TYPE_LAYA || decision_type == COMMON_DECISION_TYPE_KEV || decision_type == COMMON_DECISION_TYPE_CLEF ||
+         decision_type == COMMON_DECISION_TYPE_CLEF_OMNI ||
++        decision_type == COMMON_DECISION_TYPE_STRANDS ||
+         decision_type == COMMON_DECISION_TYPE_LFM2_D1_OMNI || decision_type == COMMON_DECISION_TYPE_VLLM_DECISION2 ||
+         decision_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV) {
+         const auto pooling_type = decision_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV ? LLAMA_POOLING_TYPE_UNSPECIFIED : LLAMA_POOLING_TYPE_NONE;
+-
+         params.embedding    = true;
+         params.pooling_type = pooling_type;
+ 
+diff --git a/common/common.h b/common/common.h
+index 3899706..652bbe0 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -1057,6 +1057,7 @@ enum common_decision_type {
+     COMMON_DECISION_TYPE_NIMBLE,  // same as openjev, the prompt lists all the questions of the request
+     COMMON_DECISION_TYPE_LAYA,    // score of one marker token per option, read from the embeddings output
+     COMMON_DECISION_TYPE_CLEF,    // all questions in one prompt, score of option i read from the embeddings output at row i
++    COMMON_DECISION_TYPE_STRANDS, // Clef-like joint head with pointer_rows (Strands)
+     COMMON_DECISION_TYPE_PPLX_DECIDER, // same as openjev, label codes of 1 or 2 letters
+     COMMON_DECISION_TYPE_VLLM_DECISION2, // score of each option read from the embeddings output, the options of a question are marked in the batch
+     COMMON_DECISION_TYPE_VLLM_D3, // same as pplx-decider, non-causal attention
+diff --git a/include/llama.h b/include/llama.h
+index e24b01b..aa6fb47 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -229,6 +229,7 @@ extern "C" {
+     enum llama_context_type {
+         LLAMA_CONTEXT_TYPE_DEFAULT = 0,
+         LLAMA_CONTEXT_TYPE_MTP     = 1,
++        LLAMA_CONTEXT_TYPE_DECISION = 2, // hidden states without vocabulary logits
+     };
+ 
+     // the head on the block of a DFlash draft model
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index f8f71a1..5e09e2c 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -122,6 +122,7 @@ static void llama_verify_hadamard_graph(
+ 
+ static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
+     switch (ctx_type) {
++        case LLAMA_CONTEXT_TYPE_DECISION:
+         case LLAMA_CONTEXT_TYPE_DEFAULT: return LLM_GRAPH_TYPE_DEFAULT;
+         case LLAMA_CONTEXT_TYPE_MTP    : return LLM_GRAPH_TYPE_DECODER_MTP;
+     }
+diff --git a/tools/server/CMakeLists.txt b/tools/server/CMakeLists.txt
+index 6b39989..45d923b 100644
+--- a/tools/server/CMakeLists.txt
++++ b/tools/server/CMakeLists.txt
+@@ -45,6 +45,21 @@ target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR}/src)
+ target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
+ target_link_libraries(${TARGET} PRIVATE vendor::hash)
+ 
++# Clef joint head (zerollama L6) — sources live at repo llama/clef/, not in ggml-org tree.
++# Pass -DZEROLLAMA_CLEF_DIR=/path/to/llama/clef from build_llama_server.sh.
++if (DEFINED ZEROLLAMA_CLEF_DIR AND EXISTS "${ZEROLLAMA_CLEF_DIR}/clef.cpp")
++    target_sources(${TARGET} PRIVATE ${ZEROLLAMA_CLEF_DIR}/clef.cpp)
++    target_include_directories(${TARGET} PRIVATE ${ZEROLLAMA_CLEF_DIR})
++    message(STATUS "server-context: linking Clef head from ${ZEROLLAMA_CLEF_DIR}")
++endif()
++
++# Pass -DZEROLLAMA_STRANDS_DIR=/path/to/llama/strands from build_llama_server.sh.
++if (DEFINED ZEROLLAMA_STRANDS_DIR AND EXISTS "${ZEROLLAMA_STRANDS_DIR}/strands.cpp")
++    target_sources(${TARGET} PRIVATE ${ZEROLLAMA_STRANDS_DIR}/strands.cpp)
++    target_include_directories(${TARGET} PRIVATE ${ZEROLLAMA_STRANDS_DIR})
++    message(STATUS "server-context: linking Strands head from ${ZEROLLAMA_STRANDS_DIR}")
++endif()
++
+ 
+ # llama-server-impl: server logic, reusable by app
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 7f245e9..5473e80 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,4 +1,6 @@
+ #include "server-context.h"
++#include "clef.h"
++#include "strands.h"
+ #include <atomic>
+ #include <thread>
+ #include "base64.hpp"
+@@ -369,6 +371,7 @@ struct server_slot {
+     // multimodal
+     mtmd_context * mctx = nullptr;
+     mtmd::batch_ptr mbatch = nullptr;
++    std::vector<std::vector<float>> score_embeddings;
+ 
+     struct tts_ctx {
+         mtmd_helper::gen_audio ctx;
+@@ -746,6 +749,7 @@ struct server_slot {
+         SLT_DBG(*this, "%s", "\n");
+ 
+         spec_is_replay = false;
++        score_embeddings.clear();
+ 
+         last_nl_pos    = 0;
+         generated      = {};
+@@ -822,6 +826,16 @@ struct server_slot {
+                 (ggml_time_us() - t_start) / 1000.0, n_text, (int) prompt.tokens.size());
+     }
+ 
++    void collect_score_embeddings(const common_batch & batch) {
++        if (!task || (task->score_fields.is_null() && task->pointer_rows.is_null())) return;
++        // Embedding mode returns every token, including image tokens with logits disabled.
++        const int width = llama_model_n_embd_out(llama_get_model(ctx_tgt));
++        for (int32_t i = 0; i < batch.size(); ++i) {
++            if (batch.tokens[i].seq_id != id) continue;
++            const float * row = llama_get_embeddings_ith(ctx_tgt, i);
++            if (!row) throw std::runtime_error("decision model did not return hidden states");
++            score_embeddings.emplace_back(row, row + width);
++        }
+     }
+ 
+     bool need_embd() const {
+@@ -906,6 +920,17 @@ struct server_slot {
+         return !!spec;
+     }
+ 
++    bool uses_dflash() const {
++        if (!task) {
++            return false;
++        }
++        return std::find(
++                   task->params.speculative.types.begin(),
++                   task->params.speculative.types.end(),
++                   COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != task->params.speculative.types.end();
++    }
++
++
+     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match.
+     // a fixed seed must emit the target's own samples, which sample-and-match already does.
+     // rejection can keep a draft token plain decoding would not have drawn.
+@@ -1304,9 +1329,7 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
+ // returns 0 on success
+ // caller need to update prompt.tokens after a successful call to keep track of the processing progress
+ // note: this is not a member of server_slot because we want to run it inside yield_to_queue
+-//       slot is passed as const to avoid accidental modification of the slot state
+-//       some pointers are allowed to be used, they are not used by to_json()
+-static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out) {
++static int process_mtmd_chunk(server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out) {
+     GGML_ASSERT(slot.mctx);
+     const auto & mctx = slot.mctx;
+     const auto & input_tokens = slot.task->tokens;
+@@ -1318,9 +1341,9 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
+             float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
+             if (embd) {
+                 struct cb_data_t {
+-                    common_speculative * spec;
++                    server_slot * slot;
+                     llama_context * ctx;
+-                } cb_data = { slot.spec, slot.ctx_tgt };
++                } cb_data = { &slot, slot.ctx_tgt };
+ 
+                 static auto cb = [](const mtmd_helper_embd_batch * b, void * user_data) {
+                     const auto * data = static_cast<cb_data_t *>(user_data);
+@@ -1334,7 +1357,11 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
+                         batch.add_embd({ b->embd + (size_t) i * b->n_embd, 1, (size_t) b->n_embd }, pos, b->seq_id, false);
+                     }
+ 
+-                    return common_speculative_process(data->spec, batch) ? 0 : 1;
++                    if (!common_speculative_process(data->slot->spec, batch)) {
++                        return 1;
++                    }
++                    data->slot->collect_score_embeddings(batch);
++                    return 0;
+                 };
+ 
+                 llama_pos new_n_past; // unused for now
+@@ -1420,6 +1447,8 @@ public:
+     //  - when not in sleeping state
+     //  - and, with thread-safe APIs (e.g., tokenizer calls)
+     llama_model * model_tgt = nullptr;
++    std::unique_ptr<clef_head> clef;
++    std::unique_ptr<strands_head> strands;
+ 
+     // Laya /v1/decisions: sync encode+CPU head (serialized; dedicated --decisions servers)
+     std::mutex mutex_laya;
+@@ -3325,6 +3354,24 @@ private:
+         res->n_tokens  = slot.task->n_tokens();
+         res->res_type  = slot.task->params.res_type;
+ 
++        if (!slot.task->score_fields.is_null() || !slot.task->pointer_rows.is_null()) {
++            try {
++                llama_tokens tokens;
++                for (size_t i = 0; i < slot.task->tokens.size(); ++i) tokens.push_back(slot.task->tokens[i]);
++                if (!slot.task->pointer_rows.is_null()) {
++                    if (!strands) strands.reset(new strands_head(params_base.model.path));
++                    res->score_logits = strands->score(slot.score_embeddings, tokens, slot.task->pointer_rows);
++                } else {
++                    if (!clef) clef.reset(new clef_head(params_base.model.path));
++                    res->score_logits = clef->score(slot.score_embeddings, tokens, slot.task->score_fields);
++                }
++            } catch (const std::exception & e) {
++                send_error(slot, e.what(), ERROR_TYPE_SERVER);
++                return;
++            }
++            queue_results.send(std::move(res));
++            return;
++        }
+ 
+         const int n_embd_out = llama_model_n_embd_out(model_tgt);
+ 
+@@ -3884,6 +3931,61 @@ private:
+     }
+ 
+     // returns false to decline the task, it is offered again after the decode is done
++    bool has_generating_slot() const {
++        for (const auto & slot : slots) {
++            if (slot.state == SLOT_STATE_GENERATING) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    // DI7: while decode-hot, allow new COMPLETION/INFILL launches on periodic / starve
++    // windows. attempt<=1 → off. Clock = decode batches since last launch (metrics.n_decode).
++    bool may_launch_new_prefill() const {
++        if (prefill_attempt_interval <= 1) {
++            return true;
++        }
++        if (!has_generating_slot()) {
++            return true;
++        }
++        const uint64_t n = metrics.n_decode;
++        const uint64_t since = n >= n_decode_at_last_prefill_launch
++            ? n - n_decode_at_last_prefill_launch
++            : 0;
++        // Starve: force join after this many decode batches with no new launch.
++        if (prefill_any_attempt_interval > 1 &&
++            since >= (uint64_t) prefill_any_attempt_interval) {
++            return true;
++        }
++        // Periodic: every `attempt` decode batches since last launch (not absolute n).
++        if (since > 0 && (since % (uint64_t) prefill_attempt_interval) == 0) {
++            return true;
++        }
++        return false;
++    }
++
++    void note_prefill_launched() {
++        n_decode_at_last_prefill_launch = metrics.n_decode;
++    }
++
++    // Re-offer cadence-deferred tasks after a decode step so they are not stuck until a slot frees.
++    void maybe_requeue_deferred_prefills() {
++        if (prefill_attempt_interval <= 1) {
++            return;
++        }
++        if (!may_launch_new_prefill()) {
++            return;
++        }
++        // pop_deferred_tasks moves every deferred task back, the first idle slot only picks which one goes first
++        for (auto & slot : slots) {
++            if (!slot.is_processing()) {
++                queue_tasks.pop_deferred_tasks(slot.id);
++                break;
++            }
++        }
++    }
++
+     // Stop every draft and leave its evaluated tokens in the slot. The next
+     // task selects that slot by the shared prefix. Safe only between batches:
+     // process_single_task declines work while a decode is in progress.
+@@ -4849,6 +4951,10 @@ private:
+                 break; // stop any further processing
+             }
+         }
++
++        // DI7: after decode steps advance metrics.n_decode, re-offer cadence-deferred prompts
++        // while free slots exist (defer alone only wakes on slot release).
++        maybe_requeue_deferred_prefills();
+     }
+ 
+     // realtime conversations (SERVER_TASK_TYPE_REALTIME) drive their own decode loop, see server_realtime_slot
+@@ -6305,6 +6411,7 @@ private:
+         };
+ 
+         iterate(slots, [&](server_slot & slot) {
++            slot.collect_score_embeddings(batch.view);
+             // optionally send prompt processing progress
+             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
+                 if (slot.task->params.stream && slot.task->params.return_progress) {
+@@ -6850,6 +6957,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
+ 
+     auto res = create_response();
++    {
++        const auto dt = common_get_decision_type(ctx_server.model_tgt);
++        if (dt == COMMON_DECISION_TYPE_CLEF || dt == COMMON_DECISION_TYPE_STRANDS) {
++            res->error(format_error_response("This model requires a decision request", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++    }
+     auto completion_id = gen_chatcmplid();
+     auto & rd = res->rd;
+     auto & params = this->params;
+@@ -8942,6 +9056,47 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
+             // OAI-compat
+             task.params.res_type = res_type;
+             task.params.embd_normalize = embd_normalize;
++            if (body.contains("pointer_rows")) {
++                task.pointer_rows = body.at("pointer_rows");
++                task.params.cache_prompt = false; // the head needs every hidden state
++            }
++            if (body.contains("score_fields")) {
++                task.score_fields = body.at("score_fields");
++                task.params.cache_prompt = false; // the head needs every hidden state
++                if (body.contains("images") && !body.at("images").empty()) {
++                    if (!ctx_server.mctx) throw std::invalid_argument("model does not support images");
++                    const auto & text = task.tokens.get_tokens();
++                    const int position = body.at("image_position").get<int>();
++                    if (position < 0 || size_t(position) > text.size()) throw std::invalid_argument("invalid image position");
++                    std::string markers;
++                    for (size_t j = 0; j < body.at("images").size(); ++j) markers += mtmd_get_marker(ctx_server.mctx);
++                    auto media_inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx,
++                        json{{"prompt_string", markers + "\n"}, {"multimodal_data", body.at("images")}}, true, true, ctx_server.init_opt);
++                    auto & media = media_inputs[0];
++                    if (text.size() + media.size() > size_t(meta->slot_n_ctx)) throw std::invalid_argument("decision prompt exceeds the model context (input is never truncated)");
++                    server_tokens input(llama_tokens(text.begin(), text.begin() + position), true);
++                    for (size_t j = 0; j < media.size();) {
++                        if (media[j] == LLAMA_TOKEN_NULL) {
++                            const auto & chunk = media.find_chunk(j);
++                            input.push_back(chunk.get());
++                            j += mtmd_input_chunk_get_n_tokens(chunk.get());
++                        } else {
++                            input.push_back(media[j++]);
++                        }
++                    }
++                    input.insert(llama_tokens(text.begin() + position, text.end()));
++                    for (auto & field : task.score_fields) {
++                        auto shift = [&](json & span) {
++                            const int start = span.at(0).get<int>(), end = span.at(1).get<int>();
++                            if (start < position && end > position) throw std::invalid_argument("image splits a scoring span");
++                            if (start >= position) span = json::array({start + media.size(), end + media.size()});
++                        };
++                        shift(field.at("question"));
++                        for (auto & option : field.at("options")) shift(option);
++                    }
++                    task.tokens = std::move(input);
++                }
++            }
+ 
+             tasks.push_back(std::move(task));
+         }
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+index 2b01691..61f2d41 100644
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -1573,6 +1573,9 @@ json server_task_result_cmpl_partial::to_json_anthropic() {
+ // server_task_result_embd
+ //
+ json server_task_result_embd::to_json() {
++    if (!score_logits.is_null()) {
++        return json {{"logits", score_logits}, {"tokens_evaluated", n_tokens}};
++    }
+     return res_type == TASK_RESPONSE_TYPE_OAI_EMBD
+         ? to_json_oaicompat()
+         : to_json_non_oaicompat();
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 1ab4b91..fa65058 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -195,6 +195,8 @@ struct server_task {
+     // used by SERVER_TASK_TYPE_INFERENCE
+     task_params   params;
+     server_tokens tokens;
++    common_json score_fields; // optional decision question and option spans (Clef)
++    common_json pointer_rows; // optional Strands pointer-head rows
+ 
+     // only used by CLI, this allow tokenizing CLI inputs on server side
+     // we need this because mtmd_context and vocab are not accessible outside of server_context
+@@ -564,6 +566,7 @@ struct server_task_result_cmpl_partial : server_task_result {
+ };
+ 
+ struct server_task_result_embd : server_task_result {
++    common_json score_logits;
+     std::vector<std::vector<float>> embedding;
+ 
+     int32_t n_tokens;

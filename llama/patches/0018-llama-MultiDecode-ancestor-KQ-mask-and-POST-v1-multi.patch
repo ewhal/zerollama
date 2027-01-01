@@ -1,0 +1,1142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zerollama <dev@zerollama.local>
+Date: Fri, 1 Jan 2027 20:40:01 +1000
+Subject: [PATCH] llama: MultiDecode ancestor KQ mask and POST /v1/multidecode
+
+Topic-squashed from b13665 quilt commits: 0112, 0113, 0114, 0131, 0132, 0134
+---
+ common/arg.cpp                                |   7 +
+ common/common.h                               |   1 +
+ examples/CMakeLists.txt                       |   1 +
+ examples/multidecode/CMakeLists.txt           |   5 +
+ .../multidecode/multidecode-exactness.cpp     | 340 ++++++++++++++++++
+ include/llama.h                               |  12 +-
+ src/llama-batch.cpp                           |  78 ++++
+ src/llama-batch.h                             |   6 +
+ src/llama-kv-cache-dsv4.cpp                   |   3 +
+ src/llama-kv-cache.cpp                        |  96 +++++
+ src/llama-kv-cache.h                          |   4 +
+ src/llama-kv-cells.h                          |  44 +++
+ tools/server/server-context.cpp               | 185 ++++++++++
+ 13 files changed, 781 insertions(+), 1 deletion(-)
+ create mode 100644 examples/multidecode/CMakeLists.txt
+ create mode 100644 examples/multidecode/multidecode-exactness.cpp
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index bcc48bf..3f99d2e 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -3733,6 +3733,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         }
+     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_RERANKING"));
+     add_opt(common_arg(
++    add_opt(common_arg(
++        {"--multidecode"},
++        string_format("enable MultiDecode forest endpoint /v1/multidecode (default: %s)", "disabled"),
++        [](common_params & params) {
++            params.multidecode = true;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MULTIDECODE"));
+     add_opt(common_arg(
+         {"--api-key"}, "KEY",
+         "API key to use for authentication, multiple keys can be provided as a comma-separated list (default: none)",
+diff --git a/common/common.h b/common/common.h
+index 04dda0f..5d8b514 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -692,6 +692,7 @@ struct common_params {
+ 
+     // embedding
+     bool embedding         = false; // get only sentence embedding
++    bool multidecode       = false; // enable /v1/multidecode (forest decode)
+     int32_t embd_normalize = 2;     // normalisation for embeddings (-1=none, 0=max absolute int16, 1=taxicab, 2=euclidean, >2=p-norm)
+     std::string embd_out   = "";    // empty = default, "array" = [[],[]...], "json" = openai style, "json+" = same "json" + cosine similarity matrix
+     std::string embd_sep   = "\n";  // separator of embeddings
+diff --git a/examples/CMakeLists.txt b/examples/CMakeLists.txt
+index 39f802d..25804ce 100644
+--- a/examples/CMakeLists.txt
++++ b/examples/CMakeLists.txt
+@@ -29,6 +29,7 @@ else()
+     add_subdirectory(retrieval)
+     add_subdirectory(simple)
+     add_subdirectory(simple-chat)
++    add_subdirectory(multidecode)
+     add_subdirectory(speculative)
+     add_subdirectory(speculative-simple)
+     add_subdirectory(gen-docs)
+diff --git a/examples/multidecode/CMakeLists.txt b/examples/multidecode/CMakeLists.txt
+new file mode 100644
+index 0000000..8713adf
+--- /dev/null
++++ b/examples/multidecode/CMakeLists.txt
+@@ -0,0 +1,5 @@
++set(TARGET llama-multidecode-exactness)
++add_executable(${TARGET} multidecode-exactness.cpp)
++install(TARGETS ${TARGET} RUNTIME)
++target_link_libraries(${TARGET} PRIVATE llama ${CMAKE_THREAD_LIBS_INIT})
++target_compile_features(${TARGET} PRIVATE cxx_std_17)
+diff --git a/examples/multidecode/multidecode-exactness.cpp b/examples/multidecode/multidecode-exactness.cpp
+new file mode 100644
+index 0000000..28cf43e
+--- /dev/null
++++ b/examples/multidecode/multidecode-exactness.cpp
+@@ -0,0 +1,340 @@
++// MultiDecode exactness lab (zerollama 0129)
++//
++// Packs shared prefix + 2 branches into one forest decode with parent[] + tree-depth pos[],
++// then compares leaf logits to two independent linear prefills.
++//
++// Usage:
++//   MULTIDECODE_MODEL=/path/model.gguf ./llama-multidecode-exactness
++//   # or: ./llama-multidecode-exactness -m /path/model.gguf
++// Skip (exit 0) if no model is provided.
++
++#include "llama.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++static void print_usage(const char * argv0) {
++    fprintf(stderr,
++            "usage: %s [-m model.gguf] [-ngl N]\n"
++            "  or set MULTIDECODE_MODEL=/path/model.gguf\n"
++            "  exits 0 without a model (CI skip)\n",
++            argv0);
++}
++
++static std::vector<llama_token> tokenize(const llama_vocab * vocab, const std::string & text, bool add_special) {
++    const int n = -llama_tokenize(vocab, text.c_str(), text.size(), nullptr, 0, add_special, true);
++    std::vector<llama_token> out(n);
++    if (llama_tokenize(vocab, text.c_str(), text.size(), out.data(), out.size(), add_special, true) < 0) {
++        fprintf(stderr, "tokenize failed\n");
++        exit(1);
++    }
++    return out;
++}
++
++static float max_abs_diff(const float * a, const float * b, int n) {
++    float m = 0.0f;
++    for (int i = 0; i < n; ++i) {
++        m = std::max(m, std::fabs(a[i] - b[i]));
++    }
++    return m;
++}
++
++static int decode_linear_leaf_logits(
++        llama_context * ctx,
++        const std::vector<llama_token> & tokens,
++        std::vector<float> & out_logits) {
++    llama_memory_clear(llama_get_memory(ctx), true);
++
++    const int n = (int) tokens.size();
++    llama_batch batch = llama_batch_init(n, 0, 1);
++    batch.n_tokens = n;
++    for (int i = 0; i < n; ++i) {
++        batch.token[i]     = tokens[i];
++        batch.pos[i]       = i;
++        batch.n_seq_id[i]  = 1;
++        batch.seq_id[i][0] = 0;
++        batch.logits[i]    = (i == n - 1) ? 1 : 0;
++    }
++    // parent stays NULL (standard causal)
++    if (llama_decode(ctx, batch) != 0) {
++        fprintf(stderr, "linear llama_decode failed\n");
++        llama_batch_free(batch);
++        return 1;
++    }
++    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
++    const float * logits = llama_get_logits_ith(ctx, n - 1);
++    if (!logits) {
++        fprintf(stderr, "linear: null logits\n");
++        llama_batch_free(batch);
++        return 1;
++    }
++    out_logits.assign(logits, logits + n_vocab);
++    llama_batch_free(batch);
++    return 0;
++}
++
++int main(int argc, char ** argv) {
++    std::string model_path;
++    int ngl = 99;
++
++    if (const char * env = getenv("MULTIDECODE_MODEL")) {
++        model_path = env;
++    }
++
++    for (int i = 1; i < argc; ++i) {
++        if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
++            model_path = argv[++i];
++        } else if (strcmp(argv[i], "-ngl") == 0 && i + 1 < argc) {
++            ngl = std::atoi(argv[++i]);
++        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
++            print_usage(argv[0]);
++            return 0;
++        }
++    }
++
++    if (model_path.empty()) {
++        fprintf(stderr, "multidecode-exactness: no model (set MULTIDECODE_MODEL or -m); skip\n");
++        return 0;
++    }
++
++    ggml_backend_load_all();
++
++    llama_model_params mparams = llama_model_default_params();
++    mparams.n_gpu_layers = ngl;
++    llama_model * model = llama_model_load_from_file(model_path.c_str(), mparams);
++    if (!model) {
++        fprintf(stderr, "failed to load model: %s\n", model_path.c_str());
++        return 1;
++    }
++
++    const llama_vocab * vocab = llama_model_get_vocab(model);
++    const int n_vocab = llama_vocab_n_tokens(vocab);
++
++    // Forest: prefix + two short branches (shared root path)
++    const auto prefix = tokenize(vocab, "The capital of France is", true);
++    const auto branch_a = tokenize(vocab, " Paris", false);
++    const auto branch_b = tokenize(vocab, " Lyon", false);
++
++    if (prefix.empty() || branch_a.empty() || branch_b.empty()) {
++        fprintf(stderr, "empty tokenize result\n");
++        return 1;
++    }
++
++    // Build flat forest batch:
++    //   [prefix...][branch_a...][branch_b...]
++    // parents: chain within each path; branch roots attach to last prefix token
++    std::vector<llama_token> forest_tok;
++    std::vector<llama_pos>   forest_pos;
++    std::vector<int32_t>     forest_parent;
++    std::vector<int8_t>      forest_logits;
++
++    auto append_chain = [&](const std::vector<llama_token> & toks, int32_t parent0, llama_pos depth0, bool mark_leaf) {
++        int32_t prev = parent0;
++        for (size_t i = 0; i < toks.size(); ++i) {
++            forest_tok.push_back(toks[i]);
++            forest_pos.push_back(depth0 + (llama_pos) i);
++            forest_parent.push_back(prev);
++            forest_logits.push_back(0);
++            prev = (int32_t) forest_tok.size() - 1;
++        }
++        if (mark_leaf && !forest_logits.empty()) {
++            forest_logits.back() = 1;
++        }
++        return prev; // last index
++    };
++
++    // prefix: roots with parent -1, depths 0..n-1
++    int32_t last_prefix = -1;
++    for (size_t i = 0; i < prefix.size(); ++i) {
++        forest_tok.push_back(prefix[i]);
++        forest_pos.push_back((llama_pos) i);
++        forest_parent.push_back(last_prefix);
++        forest_logits.push_back(0);
++        last_prefix = (int32_t) forest_tok.size() - 1;
++    }
++    const int leaf_a = append_chain(branch_a, last_prefix, (llama_pos) prefix.size(), true);
++    const int leaf_b = append_chain(branch_b, last_prefix, (llama_pos) prefix.size(), true);
++    (void) leaf_a;
++    (void) leaf_b;
++
++    const int n_forest = (int) forest_tok.size();
++    fprintf(stderr, "forest tokens=%d prefix=%zu branch_a=%zu branch_b=%zu leaves=%d,%d\n",
++            n_forest, prefix.size(), branch_a.size(), branch_b.size(), leaf_a, leaf_b);
++
++    llama_context_params cparams = llama_context_default_params();
++    cparams.n_ctx   = n_forest + 64;
++    cparams.n_batch = std::max(n_forest, 8);
++    cparams.n_ubatch = cparams.n_batch;
++    cparams.n_seq_max = 1;
++
++    llama_context * ctx = llama_init_from_model(model, cparams);
++    if (!ctx) {
++        fprintf(stderr, "failed to create context\n");
++        return 1;
++    }
++
++    const float eps = 2e-2f; // fp16-tolerant
++
++    // --- Step 1: MultiDecode forest (one-shot) ---
++    llama_memory_clear(llama_get_memory(ctx), true);
++    llama_batch batch = llama_batch_init(n_forest, 0, 1);
++    batch.n_tokens = n_forest;
++    batch.parent = (int32_t *) malloc(sizeof(int32_t) * n_forest);
++    for (int i = 0; i < n_forest; ++i) {
++        batch.token[i]     = forest_tok[i];
++        batch.pos[i]       = forest_pos[i];
++        batch.parent[i]    = forest_parent[i];
++        batch.n_seq_id[i]  = 1;
++        batch.seq_id[i][0] = 0;
++        batch.logits[i]    = forest_logits[i];
++    }
++
++    if (llama_decode(ctx, batch) != 0) {
++        fprintf(stderr, "MultiDecode step1 llama_decode failed\n");
++        llama_batch_free(batch);
++        llama_free(ctx);
++        llama_model_free(model);
++        return 1;
++    }
++
++    const float * md_a = llama_get_logits_ith(ctx, leaf_a);
++    const float * md_b = llama_get_logits_ith(ctx, leaf_b);
++    if (!md_a || !md_b) {
++        fprintf(stderr, "MultiDecode step1: null leaf logits\n");
++        llama_batch_free(batch);
++        llama_free(ctx);
++        llama_model_free(model);
++        return 1;
++    }
++    std::vector<float> md_logits_a(md_a, md_a + n_vocab);
++    std::vector<float> md_logits_b(md_b, md_b + n_vocab);
++    // pick greedy next tokens from forest leaves (fixed for both paths)
++    int best_a = 0, best_b = 0;
++    for (int v = 1; v < n_vocab; ++v) {
++        if (md_logits_a[v] > md_logits_a[best_a]) best_a = v;
++        if (md_logits_b[v] > md_logits_b[best_b]) best_b = v;
++    }
++    llama_batch_free(batch);
++
++    std::vector<llama_token> path_a = prefix;
++    path_a.insert(path_a.end(), branch_a.begin(), branch_a.end());
++    std::vector<llama_token> path_b = prefix;
++    path_b.insert(path_b.end(), branch_b.begin(), branch_b.end());
++
++    std::vector<float> lin_a, lin_b;
++    if (decode_linear_leaf_logits(ctx, path_a, lin_a) != 0) {
++        return 1;
++    }
++    if (decode_linear_leaf_logits(ctx, path_b, lin_b) != 0) {
++        return 1;
++    }
++
++    const float da = max_abs_diff(md_logits_a.data(), lin_a.data(), n_vocab);
++    const float db = max_abs_diff(md_logits_b.data(), lin_b.data(), n_vocab);
++    fprintf(stderr, "step1 max_abs_diff leaf_a=%.6g leaf_b=%.6g (eps=%.3g)\n", da, db, eps);
++    if (da > eps || db > eps) {
++        fprintf(stderr, "FAIL: step1 MultiDecode logits diverge from linear\n");
++        llama_free(ctx);
++        llama_model_free(model);
++        return 1;
++    }
++    fprintf(stderr, "PASS: step1 one-shot forest\n");
++
++    // --- Step 2: multi-step append (reuse KV via parent_node_id) ---
++    // Rebuild forest KV (cleared by linear baselines above)
++    llama_memory_clear(llama_get_memory(ctx), true);
++    {
++        llama_batch b1 = llama_batch_init(n_forest, 0, 1);
++        b1.n_tokens = n_forest;
++        b1.parent = (int32_t *) malloc(sizeof(int32_t) * n_forest);
++        for (int i = 0; i < n_forest; ++i) {
++            b1.token[i] = forest_tok[i];
++            b1.pos[i] = forest_pos[i];
++            b1.parent[i] = forest_parent[i];
++            b1.n_seq_id[i] = 1;
++            b1.seq_id[i][0] = 0;
++            b1.logits[i] = 0; // no need for step1 logits again
++        }
++        if (llama_decode(ctx, b1) != 0) {
++            fprintf(stderr, "MultiDecode step2 rebuild failed\n");
++            llama_batch_free(b1);
++            return 1;
++        }
++        llama_batch_free(b1);
++    }
++
++    const llama_pos depth_next = (llama_pos) (prefix.size() + std::max(branch_a.size(), branch_b.size()));
++    const int32_t nid_a = n_forest;
++    const int32_t nid_b = n_forest + 1;
++
++    llama_batch b2 = llama_batch_init(2, 0, 1);
++    b2.n_tokens = 2;
++    b2.parent = (int32_t *) malloc(sizeof(int32_t) * 2);
++    b2.node_id = (int32_t *) malloc(sizeof(int32_t) * 2);
++    b2.parent_node_id = (int32_t *) malloc(sizeof(int32_t) * 2);
++    // leaf A continuation
++    b2.token[0] = best_a;
++    b2.pos[0] = depth_next;
++    b2.parent[0] = -1;
++    b2.node_id[0] = nid_a;
++    b2.parent_node_id[0] = leaf_a; // one-shot synth used batch index as node_id
++    b2.n_seq_id[0] = 1;
++    b2.seq_id[0][0] = 0;
++    b2.logits[0] = 1;
++    // leaf B continuation
++    b2.token[1] = best_b;
++    b2.pos[1] = depth_next;
++    b2.parent[1] = -1;
++    b2.node_id[1] = nid_b;
++    b2.parent_node_id[1] = leaf_b;
++    b2.n_seq_id[1] = 1;
++    b2.seq_id[1][0] = 0;
++    b2.logits[1] = 1;
++
++    if (llama_decode(ctx, b2) != 0) {
++        fprintf(stderr, "MultiDecode step2 llama_decode failed\n");
++        llama_batch_free(b2);
++        llama_free(ctx);
++        llama_model_free(model);
++        return 1;
++    }
++    const float * md2_a = llama_get_logits_ith(ctx, 0);
++    const float * md2_b = llama_get_logits_ith(ctx, 1);
++    if (!md2_a || !md2_b) {
++        fprintf(stderr, "MultiDecode step2: null logits\n");
++        llama_batch_free(b2);
++        return 1;
++    }
++    std::vector<float> md2a(md2_a, md2_a + n_vocab);
++    std::vector<float> md2b(md2_b, md2_b + n_vocab);
++    llama_batch_free(b2);
++
++    path_a.push_back(best_a);
++    path_b.push_back(best_b);
++    std::vector<float> lin2a, lin2b;
++    if (decode_linear_leaf_logits(ctx, path_a, lin2a) != 0) {
++        return 1;
++    }
++    if (decode_linear_leaf_logits(ctx, path_b, lin2b) != 0) {
++        return 1;
++    }
++
++    const float d2a = max_abs_diff(md2a.data(), lin2a.data(), n_vocab);
++    const float d2b = max_abs_diff(md2b.data(), lin2b.data(), n_vocab);
++    fprintf(stderr, "step2 max_abs_diff leaf_a=%.6g leaf_b=%.6g (eps=%.3g)\n", d2a, d2b, eps);
++
++    llama_free(ctx);
++    llama_model_free(model);
++
++    if (d2a > eps || d2b > eps) {
++        fprintf(stderr, "FAIL: step2 multi-step MultiDecode logits diverge from linear\n");
++        return 1;
++    }
++    fprintf(stderr, "PASS: MultiDecode step1+step2 (node_id) match linear prefills\n");
++    return 0;
++}
+diff --git a/include/llama.h b/include/llama.h
+index 4d7d9a2..af80e9d 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -273,6 +273,13 @@ extern "C" {
+     //               - if embeddings: all tokens are output
+     //               - if not:        only the last token is output
+     //            )
++    // - parent : MultiDecode ancestor mask (zerollama / WestCoastML). If non-NULL, length n_tokens;
++    //            parent[i] is the batch index of token i's parent, or -1 for a root. pos[] should be
++    //            tree depth for RoPE; KQ mask keeps only self+ancestors (siblings masked). NULL = off
++    //            (standard causal). Single seq_id; forest fits one ubatch.
++    // - node_id / parent_node_id : MultiDecode stable ids (MD1). Optional; length n_tokens when set.
++    //            When NULL with parent[] set, synthesize node_id=i and parent_node_id=parent[i].
++    //            Multi-step: set parent_node_id to ids already in KV; node_id for new cells.
+     //
+     // [DEPRECATED] use llama_batch_ext instead
+     typedef struct llama_batch {
+@@ -283,7 +290,10 @@ extern "C" {
+         llama_pos    *  pos;
+         int32_t      *  n_seq_id;
+         llama_seq_id ** seq_id;
+-        int8_t       *  logits;
++        int8_t       *  logits;   // TODO: rename this to "output"
++        int32_t      *  parent;           // MultiDecode; NULL = off
++        int32_t      *  node_id;          // MultiDecode MD1; NULL = synthesize from batch index
++        int32_t      *  parent_node_id;   // MultiDecode MD1; NULL = use parent[] as node ids
+     } llama_batch;
+ 
+     enum llama_model_kv_override_type {
+diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
+index f1ac0da..e03e5a1 100644
+--- a/src/llama-batch.cpp
++++ b/src/llama-batch.cpp
+@@ -294,6 +294,40 @@ bool llama_batch_allocr::init(
+         }
+     }
+ 
++    // MultiDecode: validate parent[] (ancestor mask). Requires explicit pos[] (tree depth).
++    if (batch.parent) {
++        if (!batch.pos) {
++            LLAMA_LOG_ERROR("%s: MultiDecode parent[] requires explicit pos[] (tree depth for RoPE)\n", __func__);
++            return false;
++        }
++        for (int32_t i = 0; i < batch.n_tokens; ++i) {
++            const int32_t p = batch.parent[i];
++            if (p < -1 || p >= batch.n_tokens || p == i) {
++                LLAMA_LOG_ERROR("%s: invalid parent[%d] = %d\n", __func__, i, p);
++                return false;
++            }
++            if (p >= 0 && p >= i) {
++                // causal packing: parents must appear earlier in the batch
++                LLAMA_LOG_ERROR("%s: parent[%d] = %d must be a prior batch index (DFS/BFS order)\n", __func__, i, p);
++                return false;
++            }
++        }
++        // cycle / depth guard
++        for (int32_t i = 0; i < batch.n_tokens; ++i) {
++            int32_t cur = i;
++            for (int d = 0; d <= batch.n_tokens; ++d) {
++                cur = batch.parent[cur];
++                if (cur < 0) {
++                    break;
++                }
++                if (d == batch.n_tokens) {
++                    LLAMA_LOG_ERROR("%s: parent[] cycle involving token %d\n", __func__, i);
++                    return false;
++                }
++            }
++        }
++    }
++
+     //
+     // build output/logits array
+     //
+@@ -450,6 +484,9 @@ bool llama_batch_allocr::init(
+             /*.span         =*/ span.empty() ? nullptr : span.data(),
+             /*.span_type    =*/ span_type.empty() ? nullptr : span_type.data(),
+             /*.attn_scope   =*/ attn_scope.empty() ? nullptr : attn_scope.data(),
++            /*.parent       =*/ nullptr,
++            /*.node_id      =*/ nullptr,
++            /*.parent_node_id=*/ nullptr,
+             /*.data         =*/ {},
+         };
+ 
+@@ -678,6 +715,9 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t
+         /*.span         =*/ nullptr,
+         /*.span_type    =*/ nullptr,
+         /*.attn_scope   =*/ nullptr,
++        /*.parent       =*/ nullptr,
++        /*.node_id      =*/ nullptr,
++        /*.parent_node_id=*/ nullptr,
+         /*.data         =*/ std::move(udata),
+     };
+ 
+@@ -741,6 +781,21 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
+         return {};
+     }
+ 
++    // MultiDecode v0: forest must fit in a single ubatch (parent indices are batch-local).
++    if (batch.parent) {
++        uint32_t n_remain = 0;
++        for (uint32_t i = 0; i < used.size(); ++i) {
++            if (!used[i]) {
++                ++n_remain;
++            }
++        }
++        if (n_remain > n_ubatch) {
++            LLAMA_LOG_ERROR("%s: MultiDecode forest (%u tokens) exceeds n_ubatch=%u — raise n_batch/n_ubatch\n",
++                    __func__, n_remain, n_ubatch);
++            return {};
++        }
++    }
++
+     std::vector<int32_t> idxs;
+ 
+     while (true) {
+@@ -764,6 +819,12 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
+ }
+ 
+ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
++    if (batch.parent) {
++        // MultiDecode forests are unequal-length branches — use split_simple with a large n_ubatch.
++        LLAMA_LOG_ERROR("%s: MultiDecode does not support split_equal; use split_simple with n_ubatch >= n_tokens\n", __func__);
++        return {};
++    }
++
+     if (sequential && has_cpl) {
+         LLAMA_LOG_ERROR("%s: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)\n", __func__);
+ 
+@@ -1130,6 +1191,10 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
+         }
+     }
+ 
++    int32_t * parent_ptr = batch.parent ? udata->parent.data() : nullptr;
++    int32_t * node_id_ptr = batch.node_id ? udata->node_id.data() : nullptr;
++    int32_t * parent_node_id_ptr = batch.parent_node_id ? udata->parent_node_id.data() : nullptr;
++
+     llama_ubatch res {
+         /*.b_equal_seqs =*/ equal_seqs,
+         /*.n_tokens     =*/ n_tokens,
+@@ -1152,6 +1217,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
+         /*.span         =*/ udata->span.empty() ? nullptr : udata->span.data(),
+         /*.span_type    =*/ udata->span_type.empty() ? nullptr : udata->span_type.data(),
+         /*.attn_scope   =*/ udata->attn_scope.empty() ? nullptr : udata->attn_scope.data(),
++        /*.parent       =*/ parent_ptr,
++        /*.node_id      =*/ node_id_ptr,
++        /*.parent_node_id=*/ parent_node_id_ptr,
+         /*.data         =*/ std::move(udata),
+     };
+ 
+@@ -1263,6 +1331,9 @@ struct llama_batch llama_batch_get_one(
+         /*n_seq_id =*/ nullptr,
+         /*seq_id   =*/ nullptr,
+         /*logits   =*/ nullptr,
++        /*parent   =*/ nullptr,
++        /*node_id  =*/ nullptr,
++        /*parent_node_id =*/ nullptr,
+     };
+ }
+ 
+@@ -1275,6 +1346,9 @@ struct llama_batch llama_batch_init(int32_t n_tokens_alloc, int32_t embd, int32_
+         /*n_seq_id =*/ nullptr,
+         /*seq_id   =*/ nullptr,
+         /*logits   =*/ nullptr,
++        /*parent   =*/ nullptr,
++        /*node_id  =*/ nullptr,
++        /*parent_node_id =*/ nullptr,
+     };
+ 
+     if (embd) {
+@@ -1292,6 +1366,7 @@ struct llama_batch llama_batch_init(int32_t n_tokens_alloc, int32_t embd, int32_
+     batch.seq_id[n_tokens_alloc] = nullptr;
+ 
+     batch.logits   = (int8_t *)        malloc(sizeof(int8_t)         * n_tokens_alloc);
++    // parent stays NULL — MultiDecode callers allocate explicitly (NULL = standard causal)
+ 
+     return batch;
+ }
+@@ -1308,6 +1383,9 @@ void llama_batch_free(struct llama_batch batch) {
+         free(batch.seq_id);
+     }
+     if (batch.logits)   free(batch.logits);
++    if (batch.parent)   free(batch.parent);
++    if (batch.node_id)  free(batch.node_id);
++    if (batch.parent_node_id) free(batch.parent_node_id);
+ }
+ 
+ 
+diff --git a/src/llama-batch.h b/src/llama-batch.h
+index 0c7fcf6..f3fd9c8 100644
+--- a/src/llama-batch.h
++++ b/src/llama-batch.h
+@@ -70,6 +70,9 @@ struct llama_ubatch {
+     int32_t      *  span;       // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_pool_span()
+     int32_t      *  span_type;  // [n_tokens], NULL if no entry has a span
+     int32_t      *  attn_scope; // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_attn_scope()
++    int32_t      *  parent;           // [n_tokens] MultiDecode; NULL = off
++    int32_t      *  node_id;          // [n_tokens] MultiDecode MD1; NULL = off/synth
++    int32_t      *  parent_node_id;   // [n_tokens] MultiDecode MD1; NULL = off/synth
+ 
+     struct data_t {
+         const ggml_tensor * embd_tensor = nullptr;
+@@ -89,6 +92,9 @@ struct llama_ubatch {
+         std::vector<int32_t>        span;
+         std::vector<int32_t>        span_type;
+         std::vector<int32_t>        attn_scope;
++        std::vector<int32_t>        parent;      // MultiDecode ancestor KQ mask
++        std::vector<int32_t>        node_id;
++        std::vector<int32_t>        parent_node_id;
+ 
+         std::vector<llama_seq_id> seq_id_data;
+     };
+diff --git a/src/llama-kv-cache-dsv4.cpp b/src/llama-kv-cache-dsv4.cpp
+index 466afa6..e7ade89 100644
+--- a/src/llama-kv-cache-dsv4.cpp
++++ b/src/llama-kv-cache-dsv4.cpp
+@@ -171,6 +171,9 @@ static llama_ubatch dsv4_build_raw_write_ubatch(const llama_ubatch & ubatch) {
+         /*.span         =*/ nullptr,
+         /*.span_type    =*/ nullptr,
+         /*.attn_scope   =*/ nullptr,
++        /*.parent       =*/ nullptr,
++        /*.node_id      =*/ nullptr,
++        /*.parent_node_id=*/ nullptr,
+         /*.data         =*/ data,
+     };
+ 
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index a064321..2990aec 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -18,6 +18,7 @@
+ #include <map>
+ #include <stdexcept>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <vector>
+ 
+ #if defined(__linux__) || defined(__APPLE__)
+@@ -1931,6 +1932,20 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+                 cells.ext_set(idx, ext);
+             }
+ 
++            // MultiDecode: stable node ids (MD1). One-shot with only parent[]: node_id = batch index.
++            if (ubatch.parent != nullptr) {
++                const int32_t nid = ubatch.node_id ? ubatch.node_id[i] : (int32_t) i;
++                int32_t pnid = -1;
++                if (ubatch.parent_node_id) {
++                    pnid = ubatch.parent_node_id[i];
++                } else if (ubatch.parent[i] >= 0) {
++                    // parent[] is a prior batch index; one-shot synth uses that index as node_id
++                    const int32_t p = ubatch.parent[i];
++                    pnid = ubatch.node_id ? ubatch.node_id[p] : p;
++                }
++                cells.node_id_set(idx, nid, pnid);
++            }
++
+             for (int32_t s = 0; s < ubatch.n_seq_id[i]; s++) {
+                 cells.seq_add(idx, ubatch.seq_id[i][s]);
+             }
+@@ -2964,6 +2979,83 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+     }
+ }
+ 
++void llama_kv_cache::set_input_kq_mask_multidecode(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
++    const uint32_t n_tokens = ubatch->n_tokens;
++
++    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
++    GGML_ASSERT(ubatch->parent != nullptr);
++    GGML_ASSERT(sinfo.n_stream() == 1); // MultiDecode: single stream
++    GGML_ASSERT(swa_type == LLAMA_SWA_TYPE_NONE);
++
++    const int64_t n_kv     = dst->ne[0];
++    const int64_t n_stream = dst->ne[3];
++    GGML_ASSERT(n_stream == 1);
++    GGML_ASSERT(n_tokens % n_stream == 0);
++    GGML_ASSERT(sinfo.size() == n_tokens);
++
++    const llama_seq_id seq_id = ubatch->seq_id[0][0];
++    const auto & cells = (*v_cells).at(seq_to_stream[seq_id]);
++
++    // node_id -> parent_node_id for all occupied cells (includes prior steps + this ubatch)
++    std::unordered_map<int32_t, int32_t> nid_to_parent;
++    nid_to_parent.reserve((size_t) n_kv);
++    for (uint32_t j = 0; j < (uint32_t) n_kv; ++j) {
++        if (cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
++            continue;
++        }
++        const int32_t nid = cells.node_id_get(j);
++        if (nid >= 0) {
++            nid_to_parent[nid] = cells.parent_node_id_get(j);
++        }
++    }
++
++    auto fill = [&](auto * data) {
++        using T = std::remove_reference_t<decltype(*data)>;
++        const T mask_keep = llama_cast<T>(0.0f);
++        const T mask_drop = llama_cast<T>(-INFINITY);
++
++        for (uint32_t i = 0; i < n_tokens; ++i) {
++            const uint32_t qcell = sinfo.idxs[0][i];
++            const int32_t qnid = cells.node_id_get(qcell);
++
++            // ancestor set of node_ids (self + walk parent_node_id)
++            std::unordered_set<int32_t> allow;
++            allow.insert(qnid);
++            int32_t cur = cells.parent_node_id_get(qcell);
++            int depth = 0;
++            while (cur >= 0 && depth <= (int) n_kv) {
++                allow.insert(cur);
++                auto it = nid_to_parent.find(cur);
++                if (it == nid_to_parent.end()) {
++                    break;
++                }
++                cur = it->second;
++                ++depth;
++            }
++
++            const uint64_t idst = n_kv * i;
++            for (uint32_t j = 0; j < (uint32_t) n_kv; ++j) {
++                if (cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
++                    data[idst + j] = mask_drop;
++                    continue;
++                }
++                const int32_t nid = cells.node_id_get(j);
++                if (nid >= 0 && allow.count(nid)) {
++                    data[idst + j] = mask_keep;
++                } else {
++                    data[idst + j] = mask_drop;
++                }
++            }
++        }
++    };
++
++    if (dst->type == GGML_TYPE_F16) {
++        fill((ggml_fp16_t *) dst->data);
++    } else {
++        fill((float *) dst->data);
++    }
++}
++
+ void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+     const int64_t n_tokens = ubatch->n_tokens;
+ 
+@@ -4252,6 +4344,10 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
+ }
+ 
+ void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
++    if (ubatch->parent != nullptr && attn_mask.raw) {
++        kv->set_input_kq_mask_multidecode(attn_mask.raw, ubatch, sinfos[i_cur]);
++        return;
++    }
+     kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
+ }
+ 
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 05a93db..4fedada 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -276,6 +276,10 @@ public:
+     void set_input_k_shift(ggml_tensor * dst) const;
+ 
+     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
++    // Dual Chunk Attention stage mask: dca_stage 0=intra, 1=succ, 2=inter
++    void set_input_kq_mask_dca(ggml_tensor * dst, const llama_ubatch * ubatch, int dca_stage) const;
++    // MultiDecode: ancestor-only KQ mask using ubatch->parent + slot cell indices
++    void set_input_kq_mask_multidecode(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
+     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+ 
+     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
+diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
+index 16df7d1..eb92b3e 100644
+--- a/src/llama-kv-cells.h
++++ b/src/llama-kv-cells.h
+@@ -83,6 +83,8 @@ public:
+             ext[i].reset();
+             shift[i] =  0;
+             seq[i].reset();
++            node_id[i] = -1;
++            parent_node_id[i] = -1;
+         }
+ 
+         has_shift = false;
+@@ -112,6 +114,8 @@ public:
+         ext.resize(n);
+         shift.resize(n);
+         seq.resize(n);
++        node_id.resize(n);
++        parent_node_id.resize(n);
+ 
+         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+             seq_bits[s].clear();
+@@ -130,6 +134,8 @@ public:
+         ext.resize(n);
+         shift.resize(n, 0);
+         seq.resize(n);
++        node_id.resize(n, -1);
++        parent_node_id.resize(n, -1);
+     }
+ 
+     // Drop empty tail. All used cells must already sit in [0, n).
+@@ -139,6 +145,8 @@ public:
+         ext.resize(n);
+         shift.resize(n);
+         seq.resize(n);
++        node_id.resize(n);
++        parent_node_id.resize(n);
+     }
+ 
+     std::vector<uint32_t> used_idxs() const {
+@@ -206,6 +214,8 @@ public:
+             res.pos[j] = pos[idx];
+             res.ext[j] = ext[idx];
+             res.seq[j] = seq[idx];
++            res.node_id[j] = node_id[idx];
++            res.parent_node_id[j] = parent_node_id[idx];
+ 
+             assert(shift[idx] == 0);
+         }
+@@ -225,6 +235,8 @@ public:
+             res.pos[j] = pos[idx];
+             res.ext[j] = ext[idx];
+             res.seq[j] = seq[idx];
++            res.node_id[j] = node_id[idx];
++            res.parent_node_id[j] = parent_node_id[idx];
+ 
+             assert(shift[idx] == 0);
+         }
+@@ -254,6 +266,8 @@ public:
+             pos[idx] = other.pos[j];
+             ext[idx] = other.ext[j];
+             seq[idx] = other.seq[j];
++            node_id[idx] = other.node_id[j];
++            parent_node_id[idx] = other.parent_node_id[j];
+ 
+             if (pos[idx] != -1) {
+                 seq_pos_add(i + j);
+@@ -285,6 +299,8 @@ public:
+             pos[idx] = other.pos[j];
+             ext[idx] = other.ext[j];
+             seq[idx] = other.seq[j];
++            node_id[idx] = other.node_id[j];
++            parent_node_id[idx] = other.parent_node_id[j];
+ 
+             if (pos[idx] != -1) {
+                 seq_pos_add(idx);
+@@ -305,6 +321,8 @@ public:
+         pos[i] = -1;
+         ext[i].reset();
+         shift[i] = 0;
++        node_id[i] = -1;
++        parent_node_id[i] = -1;
+ 
+         used.erase(i);
+     }
+@@ -324,6 +342,8 @@ public:
+             pos[i] = -1;
+             ext[i].reset();
+             shift[i] = 0;
++            node_id[i] = -1;
++            parent_node_id[i] = -1;
+ 
+             used.erase(i);
+ 
+@@ -375,6 +395,8 @@ public:
+             pos[i] = -1;
+             ext[i].reset();
+             shift[i] = 0;
++            node_id[i] = -1;
++            parent_node_id[i] = -1;
+ 
+             used.erase(i);
+ 
+@@ -625,6 +647,23 @@ public:
+         ext[i] = p;
+     }
+ 
++    // MultiDecode: stable node identity (survives across ubatches). -1 = unset.
++    void node_id_set(uint32_t i, int32_t nid, int32_t parent_nid) {
++        assert(i < node_id.size());
++        node_id[i] = nid;
++        parent_node_id[i] = parent_nid;
++    }
++
++    int32_t node_id_get(uint32_t i) const {
++        assert(i < node_id.size());
++        return node_id[i];
++    }
++
++    int32_t parent_node_id_get(uint32_t i) const {
++        assert(i < parent_node_id.size());
++        return parent_node_id[i];
++    }
++
+     // pos[i] = pos[i] + d
+     // sets "has_shift" to true
+     // note: call only if the cell is not empty
+@@ -643,6 +682,8 @@ public:
+             seq[i].reset();
+             pos[i] = -1;
+             shift[i] = 0;
++            node_id[i] = -1;
++            parent_node_id[i] = -1;
+ 
+             used.erase(i);
+ 
+@@ -684,6 +725,9 @@ private:
+     // stores extra info per cell
+     std::vector<llama_kv_cell_ext> ext;
+ 
++    // MultiDecode: stable node id + parent node id per cell (-1 = unset / non-MD)
++    std::vector<int32_t> node_id;
++    std::vector<int32_t> parent_node_id;
+ 
+     // this array accumulates any applied shifts to the pos array since the last reset_shift() call
+     // this is used to queue multiple updates to the pos array, which in the end can be applied in one go:
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 278640f..e588cb5 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1420,6 +1420,10 @@ public:
+     //  - and, with thread-safe APIs (e.g., tokenizer calls)
+     llama_model * model_tgt = nullptr;
+ 
++    // MultiDecode /v1/multidecode: sync forest decode (serialized)
++    std::mutex mutex_multidecode;
++    int32_t md_next_node_id = 0;
++
+ 
+     mtmd_context * mctx = nullptr;
+     mtmd_helper_cap mtmd_cap = {};
+@@ -8251,6 +8255,187 @@ void server_routes::init_routes() {
+         return res;
+     };
+ 
++    this->post_multidecode = [this](const server_http_req & req) {
++        auto res = create_response();
++
++        if (!params.multidecode) {
++            res->error(format_error_response(
++                "This server does not support MultiDecode. Start it with `--multidecode`",
++                ERROR_TYPE_NOT_SUPPORTED));
++            return res;
++        }
++
++        json body;
++        try {
++            body = json::parse(req.body);
++        } catch (const std::exception & e) {
++            res->error(format_error_response(std::string("invalid JSON: ") + e.what(), ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++
++        if (!body.contains("tokens") || !body.at("tokens").is_array() || body.at("tokens").empty()) {
++            res->error(format_error_response("\"tokens\" must be a non-empty array", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++        if (!body.contains("pos") || !body.at("pos").is_array()) {
++            res->error(format_error_response("\"pos\" must be an array", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++        if (!body.contains("leaves") || !body.at("leaves").is_array() || body.at("leaves").empty()) {
++            res->error(format_error_response("\"leaves\" must be a non-empty array", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++
++        std::vector<llama_token> tokens;
++        std::vector<llama_pos>   pos;
++        std::vector<int32_t>     parent;
++        std::vector<int32_t>     leaves;
++        std::vector<int32_t>     node_ids_in;
++        std::vector<int32_t>     parent_node_ids;
++        try {
++            tokens = body.at("tokens").get<std::vector<llama_token>>();
++            pos    = body.at("pos").get<std::vector<llama_pos>>();
++            leaves = body.at("leaves").get<std::vector<int32_t>>();
++            if (body.contains("node_ids") && body.at("node_ids").is_array()) {
++                node_ids_in = body.at("node_ids").get<std::vector<int32_t>>();
++            }
++            if (body.contains("parent_node_ids") && body.at("parent_node_ids").is_array()) {
++                parent_node_ids = body.at("parent_node_ids").get<std::vector<int32_t>>();
++            }
++            if (body.contains("parent") && body.at("parent").is_array()) {
++                parent = body.at("parent").get<std::vector<int32_t>>();
++            } else if (parent_node_ids.empty()) {
++                res->error(format_error_response(
++                    "\"parent\" must be an array (or provide parent_node_ids for multi-step)",
++                    ERROR_TYPE_INVALID_REQUEST));
++                return res;
++            }
++        } catch (const std::exception & e) {
++            res->error(format_error_response(std::string("invalid forest arrays: ") + e.what(), ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++
++        const int n = (int) tokens.size();
++        if (parent.empty() && !parent_node_ids.empty()) {
++            // Multi-step: ancestry is via durable node ids; batch.parent indices unused.
++            parent.assign(n, -1);
++        }
++        if ((int) pos.size() != n || (int) parent.size() != n) {
++            res->error(format_error_response("tokens/pos/parent length mismatch", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++        if (!node_ids_in.empty() && (int) node_ids_in.size() != n) {
++            res->error(format_error_response("node_ids length mismatch", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++        if (!parent_node_ids.empty() && (int) parent_node_ids.size() != n) {
++            res->error(format_error_response("parent_node_ids length mismatch", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++        for (int32_t li : leaves) {
++            if (li < 0 || li >= n) {
++                res->error(format_error_response("leaf index out of range", ERROR_TYPE_INVALID_REQUEST));
++                return res;
++            }
++        }
++
++        const bool want_logits = json_value(body, "return_logits", json_value(body, "logits", false));
++        const bool clear_kv = json_value(body, "clear", parent_node_ids.empty());
++
++        queue_tasks.wait_until_no_sleep();
++        std::unique_lock<std::mutex> lock(ctx_server.mutex_multidecode);
++
++        llama_context * lctx = ctx_server.get_ctx_tgt();
++        if (lctx == nullptr || ctx_server.model_tgt == nullptr) {
++            res->error(format_error_response("model context is not available", ERROR_TYPE_UNAVAILABLE));
++            return res;
++        }
++
++        if (clear_kv) {
++            llama_memory_clear(llama_get_memory(lctx), true);
++            ctx_server.md_next_node_id = 0;
++        }
++
++        // Assign node ids if not provided
++        std::vector<int32_t> node_ids = node_ids_in;
++        if (node_ids.empty()) {
++            node_ids.resize(n);
++            for (int i = 0; i < n; ++i) {
++                node_ids[i] = ctx_server.md_next_node_id++;
++            }
++        } else {
++            for (int32_t nid : node_ids) {
++                if (nid + 1 > ctx_server.md_next_node_id) {
++                    ctx_server.md_next_node_id = nid + 1;
++                }
++            }
++        }
++
++        llama_batch batch = llama_batch_init(n, 0, 1);
++        batch.n_tokens = n;
++        batch.parent = (int32_t *) malloc(sizeof(int32_t) * n);
++        batch.node_id = (int32_t *) malloc(sizeof(int32_t) * n);
++        batch.parent_node_id = (int32_t *) malloc(sizeof(int32_t) * n);
++        for (int i = 0; i < n; ++i) {
++            batch.token[i] = tokens[i];
++            batch.pos[i] = pos[i];
++            batch.parent[i] = parent[i];
++            batch.node_id[i] = node_ids[i];
++            if (!parent_node_ids.empty()) {
++                batch.parent_node_id[i] = parent_node_ids[i];
++            } else if (parent[i] >= 0) {
++                batch.parent_node_id[i] = node_ids[parent[i]];
++            } else {
++                batch.parent_node_id[i] = -1;
++            }
++            batch.n_seq_id[i] = 1;
++            batch.seq_id[i][0] = 0;
++            batch.logits[i] = 0;
++        }
++        for (int32_t li : leaves) {
++            batch.logits[li] = 1;
++        }
++
++        if (llama_decode(lctx, batch) != 0) {
++            llama_batch_free(batch);
++            res->error(format_error_response("llama_decode failed", ERROR_TYPE_SERVER));
++            return res;
++        }
++
++        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(ctx_server.model_tgt));
++        json results = json::array();
++        for (int32_t li : leaves) {
++            const float * logits = llama_get_logits_ith(lctx, li);
++            if (!logits) {
++                llama_batch_free(batch);
++                res->error(format_error_response("null logits for leaf", ERROR_TYPE_SERVER));
++                return res;
++            }
++            int best = 0;
++            for (int v = 1; v < n_vocab; ++v) {
++                if (logits[v] > logits[best]) {
++                    best = v;
++                }
++            }
++            json row = {
++                {"leaf", li},
++                {"token", best},
++                {"node_id", node_ids[li]},
++            };
++            if (want_logits) {
++                row["logits"] = std::vector<float>(logits, logits + n_vocab);
++            }
++            results.push_back(std::move(row));
++        }
++
++        llama_batch_free(batch);
++        res->ok({
++            {"results", results},
++            {"node_ids", node_ids},
++        });
++        return res;
++    };
++
+     this->get_lora_adapters = [this](const server_http_req & req) {
+         auto res = create_response();
+ 

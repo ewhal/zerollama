@@ -436,7 +436,7 @@ def llama_patch_health(
         issues.append("no llama/patches/*.patch files found")
     if duplicate_prefixes and not external_install:
         dups_desc = ", ".join(f"{k} ({len(v)}x)" for k, v in duplicate_prefixes.items())
-        warnings.append(
+        issues.append(
             f"duplicate numeric prefixes in llama/patches/: {dups_desc} — "
             "re-export series with `make -f Makefile.sync format-patches` so `git am` order stays deterministic"
         )

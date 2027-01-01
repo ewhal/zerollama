@@ -1,0 +1,2559 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zerollama <dev@zerollama.local>
+Date: Fri, 1 Jan 2027 20:40:02 +1000
+Subject: [PATCH] llama: host output-head shortlist and MoE expert cache
+
+Topic-squashed from b13665 quilt commits: 0147, 0149, 0154, 0155, 0156, 0157
+---
+ common/arg.cpp                  |   6 +-
+ common/common.cpp               |   7 +
+ common/common.h                 |   4 +-
+ common/speculative.cpp          |   2 +
+ include/llama.h                 |  10 +-
+ src/CMakeLists.txt              |   4 +
+ src/llama-context.cpp           |  97 ++++-
+ src/llama-context.h             |   2 +
+ src/llama-cparams.h             |   2 +
+ src/llama-flywheel.h            |  94 ++++
+ src/llama-graph.cpp             |  23 +-
+ src/llama-model.cpp             |  59 +++
+ src/llama-model.h               |   7 +
+ src/llama-moe-cache.cpp         | 356 ++++++++++++++--
+ src/llama-moe-cache.h           |   3 +-
+ src/llama-moe-resident.h        |  45 ++
+ src/llama-moe-transit.h         |  45 ++
+ src/llama-page-in.h             | 149 +++++++
+ src/llama-shortlist-top.h       | 188 ++++++++
+ src/llama-shortlist.cpp         | 730 ++++++++++++++++++++++++++++++++
+ src/llama-shortlist.h           |  21 +
+ tools/server/server-context.cpp |  93 ++++
+ 22 files changed, 1909 insertions(+), 38 deletions(-)
+ create mode 100644 src/llama-flywheel.h
+ create mode 100644 src/llama-moe-resident.h
+ create mode 100644 src/llama-moe-transit.h
+ create mode 100644 src/llama-page-in.h
+ create mode 100644 src/llama-shortlist-top.h
+ create mode 100644 src/llama-shortlist.cpp
+ create mode 100644 src/llama-shortlist.h
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 5c515ca..c14bb60 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2947,17 +2947,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+     ).set_env("LLAMA_ARG_N_CPU_MOE"));
+     add_opt(common_arg(
+         {"--moe-cache-mib"}, "N",
+-        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
++        "GPU cache size in MiB for the MoE experts kept in the CPU. With multiple GPUs, it is split among them like the layers (--tensor-split). Default: the memory left on the device after a 384 MiB reserve. 0 disables the cache",
+         [](common_params & params, int value) {
+             if (value < 0) {
+                 throw std::invalid_argument("invalid value");
+             }
++            params.moe_cache_auto = false;
+             params.moe_cache_size = (size_t) value*1024*1024;
+         }
+     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
+     add_opt(common_arg(
+         {"--moe-cache-cpu-share"}, "F",
+-        string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f)", (double) params.moe_cache_cpu_share),
++        "share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1. Default: each miss runs on the host or is copied, whichever was faster when measured",
+         [](common_params & params, const std::string & value) {
+             const float share = std::stof(value);
+             if (share < 0.0f || share > 1.0f) {
+@@ -2965,6 +2966,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             }
+             params.moe_cache_cpu_share = share;
+             params.moe_cache_fit_keep.cpu_share = true;
++            params.moe_cache_cpu_share_set = true;
+         }
+     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
+     add_opt(common_arg(
+diff --git a/common/common.cpp b/common/common.cpp
+index 4aa9617..0092fb9 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -20,6 +20,7 @@
+ #include <cmath>
+ #include <chrono>
+ #include <cstdarg>
++#include <cstdlib>
+ #include <cstring>
+ #include <ctime>
+ #include <filesystem>
+@@ -2314,6 +2315,12 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+ 
+     cparams.moe_cache_size      = params.moe_cache_size;
+     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
++    cparams.moe_cache_auto      = params.moe_cache_auto;
++    if (const char * env = getenv("LLAMA_MOE_CACHE"); env != nullptr && env[0] == '0') {
++        cparams.moe_cache_auto = false;
++    }
++    // A fixed share replaces the host-versus-copy choice. An explicit size still uses that choice.
++    cparams.moe_cache_flywheel = !params.moe_cache_cpu_share_set && (cparams.moe_cache_auto || params.moe_cache_size > 0);
+ 
+     cparams.kv_offload_dir = params.kv_offload_dir.empty() ? nullptr : params.kv_offload_dir.c_str();
+ 
+diff --git a/common/common.h b/common/common.h
+index 20c7607..1da45eb 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -664,14 +664,16 @@ struct common_params {
+     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
+     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+ 
+-    size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+     // Sliding-window rings. Unset keeps them on cache_type_k / cache_type_v.
+     bool      cache_type_swa_set = false;
+     ggml_type cache_type_k_swa   = GGML_TYPE_F16;
+     ggml_type cache_type_v_swa   = GGML_TYPE_F16;
+ 
++    size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers. 0 with moe_cache_auto sizes it from free device memory
+     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
+     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
++    bool   moe_cache_auto      = true;  // size the cache from the device memory left after a 384 MiB reserve
++    bool   moe_cache_cpu_share_set = false; // the user chose a fixed share; otherwise each miss is host or copy, whichever is faster
+ 
+     std::string kv_offload_dir; // directory for the mapped K/V file of the sparse attention layers, empty = off
+ 
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 1047868..22d7cf5 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -3449,6 +3449,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
+     // the MoE cache is only used by the target context
+     result.moe_cache_size = 0;
+     result.moe_cache_fit  = false;
++    result.moe_cache_auto = false;
++    result.moe_cache_cpu_share_set = true;
+ 
+     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
+     // TODO: refactor such properties to be announced by the speculative types
+diff --git a/include/llama.h b/include/llama.h
+index aa6fb47..a6c084c 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -420,8 +420,8 @@ extern "C" {
+         enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
+         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
+ 
+-        size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
+-        float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
++        size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled unless moe_cache_auto [EXPERIMENTAL]
++        float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded. Ignored when moe_cache_flywheel is set [EXPERIMENTAL]
+ 
+         // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
+         // Linux and macOS only [EXPERIMENTAL]
+@@ -444,6 +444,8 @@ extern "C" {
+         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
+                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
+                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
++        bool moe_cache_auto;     // size the MoE cache from the device memory left after a 384 MiB reserve [EXPERIMENTAL]
++        bool moe_cache_flywheel; // run each cache miss on the host or copy it, whichever was faster when measured [EXPERIMENTAL]
+ 
+         // [EXPERIMENTAL]
+         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
+@@ -1202,6 +1204,10 @@ extern "C" {
+     // and is not necessary to call it explicitly in most cases
+     LLAMA_API void llama_synchronize(struct llama_context * ctx);
+ 
++    // Output-head shortlist. k > 0 masks every logit that cannot be among the k
++    // highest; k = 0 writes the full head. LLAMA_SHORTLIST=0 leaves the head as mul_mat.
++    // Callers pass 0 when the sampler needs the logit tail (penalties, grammar, logprobs).
++    LLAMA_API void llama_set_shortlist_k(struct llama_context * ctx, int32_t k);
+ 
+     // Token logits obtained from the last call to llama_decode()
+     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 83b5b62..8f5eb7e 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -41,6 +41,7 @@ set(LLAMA_CORE_SOURCES
+     llama-model.cpp
+     llama-quant.cpp
+     llama-sampler.cpp
++    llama-shortlist.cpp
+     llama-vocab.cpp
+     llama-vocab-regex.cpp
+     unicode-data.cpp
+@@ -73,10 +74,13 @@ configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @O
+ target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})
+ target_include_directories(llama PRIVATE ollama-compat)
+ target_include_directories(llama PUBLIC ../include)
++# vec_dot and the Q4_K/Q6_K/Q8_0 block layouts live next to the CPU backend.
++target_include_directories(llama PRIVATE ../ggml/src ../ggml/src/ggml-cpu)
+ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
+ 
+ find_package(Threads REQUIRED)
+ target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
++target_link_libraries(llama PRIVATE ggml-cpu)
+ 
+ # zerollama M22: optional UMA broker client for Darwin Metal admission (libuma_client only).
+ if (ZEROLLAMA_UMA)
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index d44475b..909e539 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -9,7 +9,9 @@
+ #include "llama-memory.h"
+ #include "llama-mmap.h"
+ #include "llama-model.h"
++#include "llama-shortlist.h"
+ #include "llama-moe-cache.h"
++#include "llama-flywheel.h"
+ #include "llama-ext.h"
+ #include "llama-sampler.h"
+ #include "llama.h"
+@@ -183,6 +185,57 @@ static const llm_fused_op_probe llm_fused_op_out_prod_probe = {
+     /*.n_tokens_per_seq =*/ 1,
+ };
+ 
++static bool llama_tensor_is_host_weight(const ggml_tensor * t) {
++    return t != nullptr && t->buffer != nullptr &&
++        ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
++        ggml_backend_buffer_is_host(t->buffer);
++}
++
++// True when a layer keeps every routed expert in host memory, which is the
++// case Flywheel can cache on the device.
++static bool llama_model_has_host_moe(const llama_model & model) {
++    if (model.hparams.n_expert == 0) {
++        return false;
++    }
++    for (const llama_layer & layer : model.layers) {
++        const ggml_tensor * experts[] = { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps };
++        bool any = false;
++        bool all_host = true;
++        for (const ggml_tensor * t : experts) {
++            if (t == nullptr) {
++                continue;
++            }
++            any = true;
++            if (!llama_tensor_is_host_weight(t)) {
++                all_host = false;
++            }
++        }
++        if (any && all_host) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// Memory left on the GPUs after the weights, the KV cache and the compute
++// buffers, minus the reserve the driver and a later graph still need.
++static size_t llama_flywheel_budget(const std::vector<ggml_backend_ptr> & backends) {
++    size_t budget = 0;
++    for (const auto & backend : backends) {
++        ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
++        const auto dev_type = ggml_backend_dev_type(dev);
++        if (dev_type != GGML_BACKEND_DEVICE_TYPE_GPU && dev_type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
++            continue;
++        }
++        size_t free = 0;
++        size_t total = 0;
++        ggml_backend_dev_memory(dev, &free, &total);
++        if (free > LLAMA_FLYWHEEL_RESERVE) {
++            budget += free - LLAMA_FLYWHEEL_RESERVE;
++        }
++    }
++    return budget;
++}
+ 
+ llama_context::llama_context(
+         const llama_model & model,
+@@ -431,6 +484,8 @@ llama_context::llama_context(
+ 
+     cparams.moe_cache_size      = params.moe_cache_size;
+     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
++    cparams.moe_cache_auto      = params.moe_cache_auto;
++    cparams.moe_cache_flywheel  = params.moe_cache_flywheel;
+ 
+     if (params.kv_offload_dir != nullptr && params.kv_offload_dir[0] != '\0') {
+ #if !defined(__linux__) && !defined(__APPLE__)
+@@ -661,7 +716,9 @@ llama_context::llama_context(
+             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
+             cparams.offload_kqv &&
+             !model.has_tensor_overrides() &&
+-            cparams.moe_cache_size == 0; // not supported by the MoE cache
++            // the MoE cache does not support pipeline parallelism
++            cparams.moe_cache_size == 0 &&
++            !(cparams.moe_cache_auto && llama_model_has_host_moe(model));
+ 
+         // pipeline parallelism requires support for async compute and events in all devices
+         if (pipeline_parallel) {
+@@ -690,13 +747,37 @@ llama_context::llama_context(
+         }
+ 
+         if (cparams.moe_cache_size > 0) {
+-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
++            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_flywheel);
+         } else if (llama_moe_cache::required(model)) {
+             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
+         }
+ 
+         sched_reserve();
+ 
++        // Flywheel: the compute buffers are reserved, so the memory still free
++        // is what a cache of experts can take. A model with no host experts,
++        // or a device with nothing left, keeps the cache off.
++        if (!moe_cache && cparams.moe_cache_auto && llama_model_has_host_moe(model)) {
++            const size_t budget = llama_flywheel_budget(backends);
++            if (budget > 0) {
++                try {
++                    cparams.moe_cache_size = budget;
++                    moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, budget, cparams.moe_cache_cpu_share, cparams.moe_cache_flywheel);
++                    // only the reserve that creates the scheduler lets the cache borrow from the compute buffers and fills it,
++                    // and the graphs now include the cache lookups
++                    sched.reset();
++                    sched_need_reserve = true;
++                    sched_reserve();
++                } catch (const std::exception & e) {
++                    LLAMA_LOG_WARN("%s: flywheel disabled: %s\n", __func__, e.what());
++                    cparams.moe_cache_size = 0;
++                    moe_cache.reset();
++                    sched.reset();
++                    sched_need_reserve = true;
++                    sched_reserve();
++                }
++            }
++        }
+ 
+         if (!cparams.flash_attn) {
+             if (ggml_is_quantized(params.type_v)) {
+@@ -3498,6 +3579,7 @@ uint32_t llama_context::graph_max_nodes() const {
+ 
+     // Dual Chunk Attention: 3× FA + LSE merge / barriers per layer.
+     if (model.hparams.dca_enabled()) {
++        res = std::max<uint32_t>(res, 24u * model.n_tensors());
+     }
+ 
+     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
+@@ -5117,6 +5199,8 @@ llama_context_params llama_context_default_params() {
+         /*.op_offload                  =*/ true,
+         /*.swa_full                    =*/ true,
+         /*.kv_unified                  =*/ false,
++        /*.moe_cache_auto              =*/ false,
++        /*.moe_cache_flywheel          =*/ false,
+         /*.sampler                     =*/ nullptr,
+         /*.n_sampler                   =*/ 0,
+         /*.ctx_other                   =*/ nullptr,
+@@ -5408,6 +5492,15 @@ void llama_synchronize(llama_context * ctx) {
+     ctx->synchronize();
+ }
+ 
++void llama_context::set_shortlist_k(int32_t k) {
++    llama_shortlist_set_k(model.output_shortlist, k);
++}
++
++void llama_set_shortlist_k(llama_context * ctx, int32_t k) {
++    if (ctx == nullptr) {
++        return;
++    }
++    ctx->set_shortlist_k(k);
+ }
+ 
+ float * llama_get_logits(llama_context * ctx) {
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 9362ce6..4ee304a 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -310,6 +310,8 @@ public:
+ 
+     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+ 
++    // k > 0 masks the CPU output head to a set containing the k highest logits.
++    void set_shortlist_k(int32_t k);
+ 
+ private:
+     llm_graph_result * get_gf_res_prev();
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 6248fc3..8b9dc3e 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -64,6 +64,8 @@ struct llama_cparams {
+ 
+     size_t moe_cache_size;
+     float  moe_cache_cpu_share;
++    bool   moe_cache_auto     = false;
++    bool   moe_cache_flywheel = false;
+ 
+     std::string kv_offload_dir; // K/V of the sparse attention layers in a mapped file in this dir, empty = off
+ 
+diff --git a/src/llama-flywheel.h b/src/llama-flywheel.h
+new file mode 100644
+index 0000000..d14032f
+--- /dev/null
++++ b/src/llama-flywheel.h
+@@ -0,0 +1,94 @@
++#pragma once
++
++// Which cold experts of one batch run on the host.
++//
++// The experts are ordered with the most tokens first. Each one is copied to
++// the device, or computed on the host, whichever keeps the two running totals
++// from falling behind. A long prompt pays for the copy once. A single token
++// stays on the host when the copy would take longer.
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++// Device memory left unused so the driver and later buffers still fit.
++inline constexpr size_t LLAMA_FLYWHEEL_RESERVE = 384ull << 20;
++
++// Seconds per byte. host is the first token, host_per_token each token after it.
++struct llama_flywheel_rates {
++    double host           = 0.0;
++    double host_per_token = 0.0;
++    double copy           = 0.0;
++    double slowdown       = 1.0;
++};
++
++struct llama_flywheel_miss {
++    int32_t expert = 0;
++    int32_t tokens = 1;
++};
++
++inline void llama_flywheel_place(const llama_flywheel_rates & rates, size_t bytes,
++        const std::vector<llama_flywheel_miss> & misses,
++        std::vector<int32_t> & host, std::vector<int32_t> & device) {
++    host.clear();
++    device.clear();
++    const double slow = rates.slowdown > 0.0 ? rates.slowdown : 1.0;
++    double host_time = 0.0;
++    double copy_time = 0.0;
++    for (const llama_flywheel_miss & m : misses) {
++        const int32_t tokens = std::max(m.tokens, 1);
++        const double host_s = slow * (double) bytes * (rates.host + (double) (tokens - 1) * rates.host_per_token);
++        const double copy_s = (double) bytes * rates.copy;
++        if (copy_time + copy_s >= host_time + host_s) {
++            host.push_back(m.expert);
++            host_time += host_s;
++        } else {
++            device.push_back(m.expert);
++            copy_time += copy_s;
++        }
++    }
++}
++
++#ifdef LLAMA_FLYWHEEL_TEST
++#include <cstdio>
++#include <cstdlib>
++int main() {
++    const llama_flywheel_rates slow_copy { 1e-9, 1e-10, 1e-8, 1.0 };
++    const size_t bytes = 1000;
++    std::vector<int32_t> host, device;
++
++    llama_flywheel_place(slow_copy, bytes, { { 3, 1 } }, host, device);
++    if (host.size() != 1 || host[0] != 3 || !device.empty()) {
++        std::fputs("one token should stay on the host when the copy is slower\n", stderr);
++        return 1;
++    }
++
++    llama_flywheel_place(slow_copy, bytes, { { 7, 100 } }, host, device);
++    if (device.size() != 1 || device[0] != 7 || !host.empty()) {
++        std::fputs("a long prompt should pay for the copy\n", stderr);
++        return 1;
++    }
++
++    // Most tokens first, as the caller sorts them.
++    llama_flywheel_place(slow_copy, bytes, { { 7, 100 }, { 3, 1 } }, host, device);
++    if (device.size() != 1 || device[0] != 7 || host.size() != 1 || host[0] != 3) {
++        std::fputs("the long expert is copied and the single token stays on the host\n", stderr);
++        return 1;
++    }
++
++    const llama_flywheel_rates fast_copy { 1e-8, 1e-9, 1e-12, 1.0 };
++    llama_flywheel_place(fast_copy, bytes, { { 1, 1 }, { 2, 1 } }, host, device);
++    if (!host.empty() || device.size() != 2) {
++        std::fputs("a fast copy takes every expert\n", stderr);
++        return 1;
++    }
++
++    if (LLAMA_FLYWHEEL_RESERVE != (384ull << 20)) {
++        std::fputs("reserve is not 384 MiB\n", stderr);
++        return 1;
++    }
++    std::puts("flywheel ok");
++    return 0;
++}
++#endif
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index f4e3039..925dfe8 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1,5 +1,6 @@
+ #include "llama-graph.h"
+ 
++#include "llama-shortlist.h"
+ #include "llama-impl.h"
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
+@@ -1989,7 +1990,27 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+           ggml_tensor * cur) const {
+     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
+     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+-    ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
++    ggml_tensor * res = nullptr;
++    // A folded head, a per-tensor scale, a precision override, or a LoRA on this weight
++    // changes the product the shortlist bounded.
++    const bool scaled = get_weight_scale(w) != nullptr || get_input_scale(w) != nullptr;
++    const bool prec_override = prec_policy.prec_acc.find(w) != prec_policy.prec_acc.end()
++        || prec_policy.prec_src1.find(w) != prec_policy.prec_src1.end();
++    if (cur_mm == cur && !scaled && !prec_override && w == model.output) {
++        bool lora_on_w = false;
++        for (const auto & lora : *loras) {
++            if (lora.first->get_weight(w) != nullptr) {
++                lora_on_w = true;
++                break;
++            }
++        }
++        if (!lora_on_w) {
++            res = llama_shortlist_mul(ctx0, model, w, cur_mm);
++        }
++    }
++    if (res == nullptr) {
++        res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
++    }
+ 
+     if (w->type == GGML_TYPE_NVFP4) {
+         ggml_prec_set_acc(res, GGML_PREC_BF16);
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 5613a0b..83ab041 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1,5 +1,7 @@
+ #include "llama-model.h"
+ 
++#include "llama-page-in.h"
++#include "llama-shortlist.h"
+ #include "llama-arch.h"
+ #include "llama-ext.h"
+ #include "llama-hparams.h"
+@@ -22,6 +24,7 @@
+ #include "ggml-cpp.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <cassert>
+ #include <cfloat>
+ #include <cstdint>
+@@ -1593,6 +1596,8 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
+ }
+ 
+ llama_model::~llama_model() {
++    llama_shortlist_free(output_shortlist);
++    output_shortlist = nullptr;
+     for (auto * lora : loras) {
+         delete lora;
+     }
+@@ -1884,6 +1889,56 @@ void llama_model_base::load_vocab(llama_model_loader & ml) {
+     vocab.load(ml, kv);
+ }
+ 
++static bool llama_expert_is_host_weight(const ggml_tensor * t) {
++    return t != nullptr && t->data != nullptr && t->buffer != nullptr &&
++        ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
++        ggml_backend_buffer_is_host(t->buffer);
++}
++
++// Read mapped expert weights now, when 3 GiB would remain free. mlock has
++// already faulted them in, and a private buffer was filled at load.
++static void llama_model_page_in_experts(const std::vector<llama_layer> & layers) {
++    const char * off = getenv("LLAMA_PAGE_IN");
++    if (off && off[0] == '0') {
++        return;
++    }
++    uint64_t bytes = 0;
++    std::vector<const ggml_tensor *> experts;
++    for (const llama_layer & layer : layers) {
++        const ggml_tensor * ts[] = {
++            layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps,
++        };
++        for (const ggml_tensor * t : ts) {
++            if (!llama_expert_is_host_weight(t)) {
++                continue;
++            }
++            experts.push_back(t);
++            bytes += ggml_nbytes(t);
++        }
++    }
++    if (bytes == 0) {
++        return;
++    }
++    const std::optional<uint64_t> avail = llama_mem_available();
++    if (!llama_page_in_ok(bytes, avail)) {
++        const double need_gib = (double) bytes / (double) (1ull << 30);
++        if (avail.has_value()) {
++            LLAMA_LOG_INFO("%s: leaving %.2f GiB of experts for the first tokens (%.2f GiB available, 3 GiB stays free)\n",
++                    __func__, need_gib, (double) *avail / (double) (1ull << 30));
++        } else {
++            LLAMA_LOG_INFO("%s: leaving %.2f GiB of experts for the first tokens (available memory is not reported)\n",
++                    __func__, need_gib);
++        }
++        return;
++    }
++    LLAMA_LOG_INFO("%s: reading %.2f GiB of experts into RAM\n", __func__, (double) bytes / (double) (1ull << 30));
++    const int64_t t0 = ggml_time_us();
++    volatile uint8_t sink = 0;
++    for (const ggml_tensor * t : experts) {
++        sink = (uint8_t) (sink ^ llama_page_touch(static_cast<const uint8_t *>(t->data), ggml_nbytes(t)));
++    }
++    LLAMA_LOG_INFO("%s: read experts in %.2f s\n", __func__, (ggml_time_us() - t0) / 1e6);
++    (void) sink;
+ }
+ 
+ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
+@@ -2254,6 +2309,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     load_tensors_hadamard();
+ 
++    if (ml.use_mmap && !use_mlock) {
++        llama_model_page_in_experts(layers);
++    }
++
+     return true;
+ }
+ 
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 2e1e9d3..0d42719 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -18,6 +18,7 @@ struct llama_cparams;
+ struct llama_ubatch;
+ struct llama_model_loader;
+ struct llama_model;
++struct llama_shortlist;
+ 
+ // available models
+ enum llm_type {
+@@ -869,6 +870,12 @@ struct llama_model {
+     struct ggml_tensor * output_b        = nullptr;
+     struct ggml_tensor * output_norm_enc = nullptr;
+ 
++    // NVFP4 per-tensor scale2, input_scale for LM head
++    struct ggml_tensor * output_s    = nullptr;
++    struct ggml_tensor * output_in_s = nullptr;
++
++    // CPU Q6_K / Q8_0 output head. Filled on the first one-token graph.
++    mutable struct llama_shortlist * output_shortlist = nullptr;
+ 
+     // NextN/MTP model-level projections
+     struct ggml_tensor * nextn_proj_pre  = nullptr;
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 20d6ce0..b26518a 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1,4 +1,7 @@
+ #include "llama-moe-cache.h"
++#include "llama-flywheel.h"
++#include "llama-moe-resident.h"
++#include "llama-moe-transit.h"
+ 
+ #include "llama-ext.h"
+ #include "llama-graph.h"
+@@ -8,6 +11,7 @@
+ #include "llama-model.h"
+ 
+ #include "ggml.h"
++#include "ggml-alloc.h"
+ #include "ggml-cpp.h"
+ #include "ggml-cpu.h"
+ 
+@@ -15,10 +19,12 @@
+ #include <array>
+ #include <atomic>
+ #include <cerrno>
++#include <chrono>
+ #include <cmath>
+ #include <condition_variable>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstdint>
+ #include <cstring>
+ #include <fstream>
+ #include <mutex>
+@@ -74,6 +80,7 @@ struct moe_cache_lru {
+     int32_t n_filled = 0;         // slots that hold an expert
+ 
+     std::vector<float>   crf;      // [n_layer*n_expert]
++    std::vector<uint32_t> uses;    // [n_layer*n_expert] batches that selected the expert
+     std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
+     std::vector<int64_t> clock;    // [n_layer] tokens seen by the layer (as added by plan() for each ubatch)
+ 
+@@ -88,6 +95,7 @@ struct moe_cache_lru {
+         this->n_expert = n_expert;
+         slot_map.assign(n_layer, nullptr);
+         crf.assign((size_t) n_layer*n_expert, 0.0f);
++        uses.assign((size_t) n_layer*n_expert, 0);
+         last_use.assign((size_t) n_layer*n_expert, -1);
+         clock.assign(n_layer, 0);
+         seen.assign(n_expert, 0);
+@@ -248,9 +256,14 @@ struct moe_cache_lru {
+     // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
+     // a zero slot is used at most once per token, a miss that does not get one is cached instead
+     // returns false if the ids select more distinct experts than there are slots
++    // rates != nullptr: misses run on the host or are copied, whichever finishes sooner.
++    // batch_clock counts this ubatch as one use, so a long prompt does not outweigh the tokens after it.
++    // n_transit one-batch slots follow the zero slots. A miss uses one instead of
++    // evicting an expert that has been selected at least as often.
+     template <typename F>
+-    bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
+-            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
++    bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, int32_t n_transit, F && n_cpu,
++            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit,
++            const llama_flywheel_rates * rates, size_t slot_bytes, bool batch_clock) {
+         fills.clear();
+         cpu.clear();
+         n_hit = 0;
+@@ -271,6 +284,13 @@ struct moe_cache_lru {
+             return false;
+         }
+ 
++        for (int32_t e : uniq) {
++            uint32_t & n = uses[(size_t) make_key(il, e)];
++            if (n < UINT32_MAX) {
++                n++;
++            }
++        }
++
+         int32_t * slots = slot_map[il];
+ 
+         // update the CRF of all selected experts and promote hits before choosing victims for misses
+@@ -286,15 +306,42 @@ struct moe_cache_lru {
+             }
+         }
+ 
++        // Flywheel: the experts used by the most tokens are considered first, and each
++        // miss stays on the host when the copy would finish later. The static share
++        // instead leaves the lowest-CRF misses on the CPU once the cache is full.
++        std::vector<int32_t> device_misses;
++        bool cost = false;
++        if (rates != nullptr && rates->host > 0.0 && rates->copy > 0.0 && slot_bytes > 0 && !misses.empty()) {
++            std::vector<int32_t> ntok(n_expert, 0);
++            for (size_t i = 0; i < n_ids; ++i) {
++                const int32_t e = ids[i];
++                if (e >= 0 && e < n_expert) {
++                    ntok[e]++;
++                }
++            }
++            std::vector<llama_flywheel_miss> ordered;
++            ordered.reserve(misses.size());
++            for (int32_t e : misses) {
++                ordered.push_back({ e, std::max(ntok[e], 1) });
++            }
++            std::sort(ordered.begin(), ordered.end(), [](const llama_flywheel_miss & a, const llama_flywheel_miss & b) {
++                return a.tokens != b.tokens ? a.tokens > b.tokens : a.expert < b.expert;
++            });
++            llama_flywheel_place(*rates, slot_bytes, ordered, misses, device_misses);
++            cost = true;
++        }
++
+         // the misses with the lowest CRF are left to the CPU, a miss that keeps being used gains CRF and enters the cache
+         // all misses are used at the same clock, so their CRF compare without decay
+-        const size_t n_c = std::min(n_cpu(misses.size()), misses.size());
++        const size_t n_c = cost ? misses.size() : std::min(n_cpu(misses.size()), misses.size());
+         if (n_c > 0) {
+-            std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
+-                const float crf_a = crf[make_key(il, a)];
+-                const float crf_b = crf[make_key(il, b)];
+-                return crf_a != crf_b ? crf_a < crf_b : a < b;
+-            });
++            if (!cost) {
++                std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
++                    const float crf_a = crf[make_key(il, a)];
++                    const float crf_b = crf[make_key(il, b)];
++                    return crf_a != crf_b ? crf_a < crf_b : a < b;
++                });
++            }
+             GGML_ASSERT((size_t) n_tokens*n_used == n_ids);
+             token_zero.assign(n_tokens, 0);
+             size_t n_keep = n_c;
+@@ -330,13 +377,26 @@ struct moe_cache_lru {
+             misses.erase(misses.begin(), misses.begin() + n_keep);
+         }
+ 
++        if (cost) {
++            misses.insert(misses.end(), device_misses.begin(), device_misses.end());
++        }
++
+         // fill the misses in expert order: victim() takes unused slots, and slots filled by one plan(), in list order,
+         // so consecutive experts often get consecutive slots and one upload
+         std::sort(misses.begin(), misses.end());
++        int32_t transit_used = 0;
+         for (int32_t e : misses) {
+             const int32_t s = victim(il);
+-            if (key_of[s] >= 0) {
+-                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
++            const int32_t held = key_of[s];
++            const uint32_t nu = uses[(size_t) make_key(il, e)];
++            if (held >= 0 && transit_used < n_transit && !llama_moe_may_evict(uses[(size_t) held], nu)) {
++                const int32_t slot = llama_moe_transit_slot(n_slots, n_zero, transit_used++);
++                slots[e] = slot;
++                fills.push_back({ e, slot });
++                continue;
++            }
++            if (held >= 0) {
++                slot_map[key_layer(held)][key_expert(held)] = empty;
+             } else {
+                 n_filled++;
+             }
+@@ -346,7 +406,8 @@ struct moe_cache_lru {
+             move(s, class_of(key));
+             fills.push_back({ e, s });
+         }
+-        clock[il] += n_tokens;
++        // one ubatch is one use, so a prefill does not decay the experts a later token still needs
++        clock[il] += batch_clock ? 1 : n_tokens;
+         return true;
+     }
+ };
+@@ -1047,6 +1108,7 @@ struct llama_moe_cache::impl {
+         size_t n_scalar = 0; // per-tensor scales of all layers
+         size_t host_bytes = 0;
+         int32_t n_slots = 0;
++        int32_t n_transit = 0; // one-batch slots after the zero slots
+         moe_cache_lru lru;
+         bool host = true; // all of its experts are in host memory, else they are read with ggml_backend_tensor_get
+ 
+@@ -1123,6 +1185,8 @@ struct llama_moe_cache::impl {
+ 
+     float    cpu_share = 0.0f;
+     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
++    bool     flywheel = false;
++    llama_flywheel_rates rates;
+     int32_t  n_zero    = 0; // zero slots per group
+ 
+     // the CPU share of the lookups within the graph: the device copies the misses that it leaves to the host, the selected experts and
+@@ -1217,8 +1281,8 @@ struct llama_moe_cache::impl {
+ 
+     int32_t n_layer_main = 0; // without the nextn layers
+ 
+-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+-            n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
++    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool flywheel) :
++            n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)), flywheel(flywheel),
+             n_layer_main((int32_t) model.hparams.n_layer()) {
+         for (size_t i = 0; i < backends.size(); ++i) {
+             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
+@@ -1334,15 +1398,19 @@ struct llama_moe_cache::impl {
+ 
+         // with misses on the CPU, the n_zero slots after the cached ones stay zero: the device computes these misses as zero
+         // one extra slot at the end, CUDA MMQ can read past the last expert
+-        n_zero = cpu_share > 0.0f ? std::min<int32_t>(n_expert_used, 64) : 0;
++        n_zero = (cpu_share > 0.0f || flywheel) ? std::min<int32_t>(n_expert_used, 64) : 0;
++        bool transit_on = true;
++        if (const char * e = getenv("LLAMA_MOE_TRANSIT"); e != nullptr && e[0] == '0') {
++            transit_on = false;
++        }
+         auto alloc_size = [&](const group & g, int32_t n_slots) {
+             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
+             size_t res = 0;
+             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+-                res += GGML_PAD(g.ref[ip]->nb[2]*(n_slots + n_zero + 1), alignment);
++                res += GGML_PAD(g.ref[ip]->nb[2]*((size_t) n_slots + (size_t) n_zero + (size_t) g.n_transit + 1), alignment);
+                 for (int64_t rows : g.scale_rows[ip]) {
+                     if (rows > 0) {
+-                        res += GGML_PAD(rows*sizeof(float)*(n_slots + n_zero + 1), alignment);
++                        res += GGML_PAD(rows*sizeof(float)*((size_t) n_slots + (size_t) n_zero + (size_t) g.n_transit + 1), alignment);
+                     }
+                 }
+             }
+@@ -1402,8 +1470,19 @@ struct llama_moe_cache::impl {
+             const int32_t n_expert  = g.ref[0]->ne[2];
+             const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
+             const int32_t max_slots = g.layers.size()*n_expert;
+-            while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
+-                g.n_slots++;
++            auto fill_slots = [&]() {
++                g.n_slots = 0;
++                while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
++                    g.n_slots++;
++                }
++            };
++            g.n_transit = transit_on ? LLAMA_MOE_TRANSIT_SLOTS : 0;
++            fill_slots();
++            // A cache smaller than one token is not useful. Drop the one-batch
++            // slots and spend the budget on cached experts instead.
++            if (g.n_slots < n_expert_used && g.n_transit > 0) {
++                g.n_transit = 0;
++                fill_slots();
+             }
+             if (g.n_slots < n_expert_used) {
+                 if (!g.host) {
+@@ -1411,6 +1490,7 @@ struct llama_moe_cache::impl {
+                 }
+                 LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, g.layers.size());
+                 g.n_slots = 0;
++                g.n_transit = 0;
+                 continue;
+             }
+             g.lru.init(model.layers.size(), n_expert, g.n_slots);
+@@ -1446,14 +1526,14 @@ struct llama_moe_cache::impl {
+             ggml_context * ctx = devices[g.id].ctx.get();
+             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+                 const ggml_tensor * t = g.ref[ip];
+-                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
++                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + g.n_transit + 1);
+                 GGML_ASSERT(bank->nb[2] == t->nb[2]);
+                 ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
+                 g.banks.push_back(bank);
+                 llama_moe_cache_scales scale_banks = {};
+                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                     if (g.scale_rows[ip][k] > 0) {
+-                        scale_banks[k] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, g.scale_rows[ip][k], g.n_slots + n_zero + 1);
++                        scale_banks[k] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, g.scale_rows[ip][k], g.n_slots + n_zero + g.n_transit + 1);
+                         ggml_format_name(scale_banks[k], "moe_cache.%zu.%s.%s", ig, t->name, k == LLAMA_MOE_CACHE_SCALE_WEIGHT ? "scale" : "input_scale");
+                     }
+                 }
+@@ -1467,7 +1547,7 @@ struct llama_moe_cache::impl {
+                 l.scales.resize(l.experts.size());
+                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                     ggml_tensor * bank   = g.banks[ip];
+-                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
++                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero + g.n_transit, bank->nb[1], bank->nb[2], 0);
+                     ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
+                     llama_moe_cache_scales bound = scales[ip];
+                     for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+@@ -1486,8 +1566,8 @@ struct llama_moe_cache::impl {
+                             ggml_backend_tensor_get(scale, l.scales[ip][k].data(), 0, ggml_nbytes(scale));
+                         }
+                         const int64_t rows = g.scale_rows[ip][k];
+-                        bound[k] = rows == 1 ? ggml_view_1d(ctx, scale_bank, g.n_slots + n_zero, 0) :
+-                            ggml_view_2d(ctx, scale_bank, rows, g.n_slots + n_zero, scale_bank->nb[1], 0);
++                        bound[k] = rows == 1 ? ggml_view_1d(ctx, scale_bank, g.n_slots + n_zero + g.n_transit, 0) :
++                            ggml_view_2d(ctx, scale_bank, rows, g.n_slots + n_zero + g.n_transit, scale_bank->nb[1], 0);
+                         ggml_format_name(bound[k], "moe_cache.%s", scale->name);
+                     }
+                     set_binding(l.experts[ip], { g.id, il, (int32_t) ip, cached, bound });
+@@ -1652,24 +1732,236 @@ struct llama_moe_cache::impl {
+         }
+         ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+ 
++        if (flywheel && !no_alloc) {
++            measure_flywheel();
++        }
++        if (!no_alloc) {
++            admit_resident();
++        }
++
+         for (size_t id = 0; id < devices.size(); ++id) {
+             const device & d = devices[id];
+             if (d.host_bytes == 0) {
+                 continue;
+             }
+-            LLAMA_LOG_INFO("%s: %10s MoE cache size = %8.2f MiB for %.2f MiB of host experts, %.0f%% of the misses on the CPU\n", __func__,
+-                ggml_backend_buft_name(d.buft), d.buf_size/1024.0/1024.0, d.host_bytes/1024.0/1024.0, 100.0*cpu_share);
++            LLAMA_LOG_INFO("%s: %10s MoE cache size = %8.2f MiB for %.2f MiB of host experts%s\n", __func__,
++                ggml_backend_buft_name(d.buft), d.buf_size/1024.0/1024.0, d.host_bytes/1024.0/1024.0,
++                flywheel ? ", host or copy, whichever is faster" : "");
++            if (!flywheel) {
++                LLAMA_LOG_INFO("%s: %.0f%% of the misses on the CPU once the cache is full\n", __func__, 100.0*cpu_share);
++            }
+             for (const group & g : groups) {
+                 if (g.id == (int32_t) id) {
+                     LLAMA_LOG_INFO("%s: %2zu layers, %s: %5d slots (%.1f%%, %.1f tokens worth)\n", __func__,
+                         g.layers.size(), ggml_type_name(g.ref.back()->type), g.n_slots, 100.0*g.n_slots/(g.layers.size()*g.ref[0]->ne[2]),
+                         (double) g.n_slots/(g.layers.size()*n_expert_used));
++                    if (g.n_transit > 0) {
++                        LLAMA_LOG_INFO("%s: %d one-batch slots so a rare expert does not evict a frequent one\n", __func__, g.n_transit);
++                    }
+                 }
+             }
+         }
+ 
+     }
+ 
++    // When the banks have a slot for every expert, copy them in now. Later
++    // tokens find the slot already filled instead of uploading on a miss.
++    void admit_resident() {
++        for (group & g : groups) {
++            const int32_t n_expert = g.lru.n_expert;
++            const int32_t n_layer  = (int32_t) g.layers.size();
++            if (!llama_moe_holds_all(g.n_slots, n_layer, n_expert) || g.banks.empty()) {
++                continue;
++            }
++            ggml_backend_t backend = devices[g.id].backend;
++            if (backend == nullptr) {
++                continue;
++            }
++            bool ready = true;
++            for (int32_t il : g.layers) {
++                const layer & l = layers[il];
++                if (l.experts.empty() || g.lru.slot_map[il] == nullptr) {
++                    ready = false;
++                    break;
++                }
++                for (const ggml_tensor * w : l.experts) {
++                    const size_t nbytes = (size_t) n_expert * (size_t) w->nb[2];
++                    if (w->data == nullptr || ggml_nbytes(w) < nbytes) {
++                        ready = false;
++                        break;
++                    }
++                }
++                if (!ready) {
++                    break;
++                }
++            }
++            if (!ready) {
++                continue;
++            }
++            int32_t slot = 0;
++            for (int32_t li = 0; li < n_layer; ++li) {
++                const int32_t il = g.layers[li];
++                layer & l = layers[il];
++                int32_t * slots = g.lru.slot_map[il];
++                for (int32_t e = 0; e < n_expert; ++e, ++slot) {
++                    slots[e] = llama_moe_resident_slot(li, e, n_expert);
++                    g.lru.key_of[slot] = g.lru.make_key(il, e);
++                }
++                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
++                    const ggml_tensor * w = l.experts[ip];
++                    const size_t nbytes = (size_t) n_expert * (size_t) w->nb[2];
++                    ggml_backend_tensor_set_async(backend, g.banks[ip], w->data, (size_t) li * nbytes, nbytes);
++                }
++            }
++            g.lru.n_filled = slot;
++            ggml_backend_synchronize(backend);
++            LLAMA_LOG_INFO("%s: copied every expert of %d layers into the cache\n", __func__, n_layer);
++        }
++    }
++
++    // Time one expert of the first cached layer on the CPU, and the copy of
++    // that expert onto the device. The best of three rounds, as other programs
++    // may be busy. A failed measurement leaves every miss to be uploaded.
++    void measure_flywheel() {
++        const group * g = nullptr;
++        // a borrowed group gets its banks only while a graph is built, the copy is timed on a group that owns them
++        for (const group & cur : groups) {
++            if (cur.n_slots > 0 && !cur.ref.empty() && cur.ref[0]->data != nullptr && cur.banks.size() >= cur.ref.size()) {
++                g = &cur;
++                break;
++            }
++        }
++        if (g == nullptr) {
++            flywheel = false;
++            return;
++        }
++        ggml_backend_dev_t cpu_dev = nullptr;
++        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
++            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
++            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++                cpu_dev = dev;
++                break;
++            }
++        }
++        ggml_backend_t cpu = cpu_dev != nullptr ? ggml_backend_dev_init(cpu_dev, nullptr) : nullptr;
++        if (cpu == nullptr) {
++            LLAMA_LOG_WARN("%s: flywheel could not time the host, misses are uploaded\n", __func__);
++            flywheel = false;
++            return;
++        }
++
++        auto time_expert = [&](const ggml_tensor * t, int32_t n_tokens) -> double {
++            const size_t nbytes = t->nb[2];
++            struct ggml_init_params ip = {
++                /*.mem_size   =*/ 16*ggml_tensor_overhead() + ggml_graph_overhead(),
++                /*.mem_buffer =*/ nullptr,
++                /*.no_alloc   =*/ true,
++            };
++            ggml_context * ctx = ggml_init(ip);
++            if (ctx == nullptr) {
++                return -1.0;
++            }
++            ggml_tensor * w = ggml_new_tensor_2d(ctx, t->type, t->ne[0], t->ne[1]);
++            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, t->ne[0], n_tokens);
++            ggml_tensor * y = ggml_mul_mat(ctx, w, x);
++            ggml_cgraph * gf = ggml_new_graph(ctx);
++            ggml_build_forward_expand(gf, y);
++            if (ggml_nbytes(w) > nbytes) {
++                ggml_free(ctx);
++                return -1.0;
++            }
++            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
++            if (buf == nullptr) {
++                ggml_free(ctx);
++                return -1.0;
++            }
++            ggml_backend_tensor_set(w, t->data, 0, ggml_nbytes(w));
++            std::vector<float> act((size_t) t->ne[0]*n_tokens, 0.01f);
++            ggml_backend_tensor_set(x, act.data(), 0, act.size()*sizeof(float));
++            if (ggml_backend_graph_compute(cpu, gf) != GGML_STATUS_SUCCESS) {
++                ggml_backend_buffer_free(buf);
++                ggml_free(ctx);
++                return -1.0;
++            }
++            ggml_backend_synchronize(cpu);
++            double best = 1e300;
++            for (int i = 0; i < 3; ++i) {
++                const auto t0 = std::chrono::steady_clock::now();
++                if (ggml_backend_graph_compute(cpu, gf) != GGML_STATUS_SUCCESS) {
++                    best = -1.0;
++                    break;
++                }
++                ggml_backend_synchronize(cpu);
++                const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++                best = std::min(best, dt);
++            }
++            ggml_backend_buffer_free(buf);
++            ggml_free(ctx);
++            return best;
++        };
++
++        double host_1 = 0.0;
++        double host_n = 0.0;
++        size_t bytes = 0;
++        for (const ggml_tensor * t : g->ref) {
++            if (t->data == nullptr) {
++                continue;
++            }
++            const double t1 = time_expert(t, 1);
++            const double tn = time_expert(t, 8);
++            if (t1 <= 0.0 || tn <= 0.0) {
++                ggml_backend_free(cpu);
++                LLAMA_LOG_WARN("%s: flywheel could not time a host expert, misses are uploaded\n", __func__);
++                flywheel = false;
++                return;
++            }
++            host_1 += t1;
++            host_n += tn;
++            bytes  += t->nb[2];
++        }
++        ggml_backend_free(cpu);
++        if (bytes == 0) {
++            flywheel = false;
++            return;
++        }
++
++        ggml_backend_t dev = devices[g->id].backend;
++        auto time_copy = [&]() -> double {
++            const auto t0 = std::chrono::steady_clock::now();
++            for (size_t ip = 0; ip < g->ref.size() && ip < g->banks.size(); ++ip) {
++                const ggml_tensor * t = g->ref[ip];
++                ggml_tensor * bank = g->banks[ip];
++                if (t->data == nullptr) {
++                    return -1.0;
++                }
++                ggml_backend_tensor_set(bank, t->data, 0, t->nb[2]);
++            }
++            ggml_backend_synchronize(dev);
++            return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++        };
++        double copy = 1e300;
++        for (int i = 0; i < 3; ++i) {
++            const double dt = time_copy();
++            if (dt <= 0.0) {
++                copy = -1.0;
++                break;
++            }
++            copy = std::min(copy, dt);
++        }
++        if (copy <= 0.0) {
++            LLAMA_LOG_WARN("%s: flywheel could not time the copy, misses are uploaded\n", __func__);
++            flywheel = false;
++            return;
++        }
++
++        rates.host           = host_1 / (double) bytes;
++        rates.host_per_token = std::max(0.0, (host_n / (double) bytes - rates.host) / 7.0);
++        rates.copy           = copy / (double) bytes;
++        rates.slowdown       = 1.0;
++        LLAMA_LOG_INFO("%s: flywheel host %.1f GB/s, copy %.1f GB/s\n", __func__,
++                1e-9/rates.host, 1e-9/rates.copy);
++    }
++
+     // the device that caches layer il
+     ggml_backend_t backend(int32_t il) const {
+         return devices[groups[layers[il].ig].id].backend;
+@@ -2501,15 +2793,21 @@ struct llama_moe_cache::impl {
+             write_trace(il, n_used);
+         }
+ 
+-        // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
++        // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average.
++        // Flywheel decides per miss from the measured host and copy rates, including before the cache is full.
+         const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots ? cpu_share_q : 0;
+         auto n_cpu = [&](size_t n_miss) {
+             const uint64_t acc = (uint64_t) n_miss*share_q + l.cpu_acc;
+             l.cpu_acc = acc & 0xffff;
+             return (size_t) (acc >> 16);
+         };
++        size_t slot_bytes = 0;
++        for (const ggml_tensor * w : l.experts) {
++            slot_bytes += w->nb[2];
++        }
++        const llama_flywheel_rates * place = has_cpu && flywheel ? &rates : nullptr;
+         size_t n_hit = 0;
+-        if (!g.lru.plan(pil, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
++        if (!g.lru.plan(pil, ids.data(), ids.size(), n_tokens, n_used, n_zero, g.n_transit, n_cpu, fills, cpu, n_hit, place, slot_bytes, flywheel)) {
+             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+         }
+         if (has_cpu) {
+@@ -2993,8 +3291,8 @@ struct llama_moe_cache::impl {
+     }
+ };
+ 
+-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
++llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool flywheel) :
++    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, flywheel)) {
+ }
+ 
+ llama_moe_cache::~llama_moe_cache() = default;
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 744245d..9c8160e 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -55,7 +55,8 @@ public:
+     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
+     // cpu_share is the share of the misses computed on the CPU instead of uploaded
+     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
+-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
++    // flywheel times one host expert against the copy and, for each miss, runs whichever finishes sooner
++    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool flywheel = false);
+     ~llama_moe_cache();
+ 
+     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
+diff --git a/src/llama-moe-resident.h b/src/llama-moe-resident.h
+new file mode 100644
+index 0000000..c6697b5
+--- /dev/null
++++ b/src/llama-moe-resident.h
+@@ -0,0 +1,45 @@
++#pragma once
++
++// A cache that has a slot for every expert can be filled at load. The first
++// tokens then find the expert already on the device.
++
++#include <cstdint>
++
++// True when n_slots can hold every expert of every layer in the group.
++inline bool llama_moe_holds_all(int32_t n_slots, int32_t n_layers, int32_t n_expert) {
++    if (n_slots <= 0 || n_layers <= 0 || n_expert <= 0) {
++        return false;
++    }
++    const int64_t need = (int64_t) n_layers * (int64_t) n_expert;
++    return (int64_t) n_slots >= need;
++}
++
++// Slot of one expert when the group is packed layer by layer.
++inline int32_t llama_moe_resident_slot(int32_t layer_in_group, int32_t expert, int32_t n_expert) {
++    return layer_in_group * n_expert + expert;
++}
++
++#ifdef LLAMA_MOE_RESIDENT_TEST
++#include <cstdio>
++#include <cstdlib>
++int main() {
++    if (llama_moe_holds_all(0, 2, 4) || llama_moe_holds_all(8, 0, 4) || llama_moe_holds_all(8, 2, 0)) {
++        std::fputs("an empty group does not hold every expert\n", stderr);
++        return 1;
++    }
++    if (llama_moe_holds_all(7, 2, 4)) {
++        std::fputs("seven slots cannot hold two layers of four experts\n", stderr);
++        return 1;
++    }
++    if (!llama_moe_holds_all(8, 2, 4) || !llama_moe_holds_all(9, 2, 4)) {
++        std::fputs("eight slots hold two layers of four experts\n", stderr);
++        return 1;
++    }
++    if (llama_moe_resident_slot(0, 0, 4) != 0 || llama_moe_resident_slot(1, 3, 4) != 7) {
++        std::fputs("experts are packed layer by layer\n", stderr);
++        return 1;
++    }
++    std::puts("resident ok");
++    return 0;
++}
++#endif
+diff --git a/src/llama-moe-transit.h b/src/llama-moe-transit.h
+new file mode 100644
+index 0000000..1a542cf
+--- /dev/null
++++ b/src/llama-moe-transit.h
+@@ -0,0 +1,45 @@
++#pragma once
++
++// A miss may take a cache slot only from an expert used fewer times. One
++// used as often stays, and the miss is copied into a one-batch slot.
++
++#include <cstdint>
++
++// True when the expert already in the slot has been used strictly fewer
++// times than the one that missed. An empty slot is not a use count.
++inline bool llama_moe_may_evict(uint32_t victim_uses, uint32_t newcomer_uses) {
++    return victim_uses < newcomer_uses;
++}
++
++// Slot index of one-batch copy `transit_i`, after the cached slots and the
++// zero slots the host misses read.
++inline int32_t llama_moe_transit_slot(int32_t n_slots, int32_t n_zero, int32_t transit_i) {
++    return n_slots + n_zero + transit_i;
++}
++
++// One-batch slots reserved when the cache budget can spare them.
++inline constexpr int32_t LLAMA_MOE_TRANSIT_SLOTS = 128;
++
++#ifdef LLAMA_MOE_TRANSIT_TEST
++#include <cstdio>
++int main() {
++    if (!llama_moe_may_evict(0, 1) || !llama_moe_may_evict(4, 5)) {
++        std::fputs("a miss can replace an expert used less often\n", stderr);
++        return 1;
++    }
++    if (llama_moe_may_evict(1, 1) || llama_moe_may_evict(5, 4)) {
++        std::fputs("a miss does not replace an expert used as often\n", stderr);
++        return 1;
++    }
++    if (llama_moe_transit_slot(10, 2, 0) != 12 || llama_moe_transit_slot(10, 2, 3) != 15) {
++        std::fputs("one-batch slots follow the cache and the zero slots\n", stderr);
++        return 1;
++    }
++    if (LLAMA_MOE_TRANSIT_SLOTS != 128) {
++        std::fputs("128 one-batch slots\n", stderr);
++        return 1;
++    }
++    std::puts("transit ok");
++    return 0;
++}
++#endif
+diff --git a/src/llama-page-in.h b/src/llama-page-in.h
+new file mode 100644
+index 0000000..a3e9421
+--- /dev/null
++++ b/src/llama-page-in.h
+@@ -0,0 +1,149 @@
++#pragma once
++
++// Fault host expert weights into RAM at load when 3 GiB would remain free.
++// Mapped experts otherwise enter one page at a time on the first tokens
++// that read them. LLAMA_PAGE_IN=0 skips the read.
++
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <optional>
++#include <string>
++
++#if defined(__APPLE__)
++#include <mach/mach.h>
++#endif
++
++inline constexpr uint64_t LLAMA_PAGE_IN_SPARE = 3ull << 30;
++inline constexpr size_t   LLAMA_PAGE_IN_STRIDE = 4096;
++
++// True when reading expert_bytes would leave the spare free.
++inline bool llama_page_in_ok(uint64_t expert_bytes, std::optional<uint64_t> available) {
++    if (expert_bytes == 0 || !available.has_value()) {
++        return false;
++    }
++    return *available >= expert_bytes + LLAMA_PAGE_IN_SPARE;
++}
++
++// MemAvailable from a /proc/meminfo blob, in bytes.
++inline std::optional<uint64_t> llama_parse_mem_available(const char * text) {
++    if (text == nullptr) {
++        return std::nullopt;
++    }
++    const char * p = std::strstr(text, "MemAvailable:");
++    if (p == nullptr) {
++        return std::nullopt;
++    }
++    p += std::strlen("MemAvailable:");
++    while (*p == ' ' || *p == '\t') {
++        p++;
++    }
++    char * end = nullptr;
++    const unsigned long long kib = std::strtoull(p, &end, 10);
++    if (end == p) {
++        return std::nullopt;
++    }
++    return (uint64_t) kib * 1024ull;
++}
++
++// One byte per page, folded together so the reads stay.
++inline uint8_t llama_page_touch(const uint8_t * data, size_t n) {
++    uint8_t acc = 0;
++    if (data == nullptr || n == 0) {
++        return 0;
++    }
++    for (size_t off = 0; off < n; off += LLAMA_PAGE_IN_STRIDE) {
++        acc ^= data[off];
++    }
++    acc ^= data[n - 1];
++    return acc;
++}
++
++// Bytes the system can give out now, or nothing when the platform does not say.
++inline std::optional<uint64_t> llama_mem_available() {
++#if defined(__linux__)
++    std::FILE * f = std::fopen("/proc/meminfo", "r");
++    if (f == nullptr) {
++        return std::nullopt;
++    }
++    std::string info;
++    char buf[256];
++    while (std::fgets(buf, sizeof(buf), f) != nullptr) {
++        info += buf;
++    }
++    std::fclose(f);
++    return llama_parse_mem_available(info.c_str());
++#elif defined(__APPLE__)
++    // Free, inactive and speculative pages can be handed out without paging
++    // another program's anonymous memory.
++    vm_size_t page = 0;
++    if (host_page_size(mach_host_self(), &page) != KERN_SUCCESS || page == 0) {
++        return std::nullopt;
++    }
++    vm_statistics64_data_t vm = {};
++    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
++    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) != KERN_SUCCESS) {
++        return std::nullopt;
++    }
++    const uint64_t pages = (uint64_t) vm.free_count + (uint64_t) vm.inactive_count + (uint64_t) vm.speculative_count;
++    if (pages == 0) {
++        return std::nullopt;
++    }
++    return pages * (uint64_t) page;
++#else
++    return std::nullopt;
++#endif
++}
++
++#ifdef LLAMA_PAGE_IN_TEST
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++int main() {
++    if (LLAMA_PAGE_IN_SPARE != (3ull << 30)) {
++        std::fputs("spare is not 3 GiB\n", stderr);
++        return 1;
++    }
++    if (llama_page_in_ok(0, 100) || llama_page_in_ok(1, std::nullopt)) {
++        std::fputs("an empty model or an unknown amount of memory is not read in\n", stderr);
++        return 1;
++    }
++    const uint64_t need = 1000;
++    if (!llama_page_in_ok(need, need + LLAMA_PAGE_IN_SPARE)) {
++        std::fputs("exactly 3 GiB to spare is enough\n", stderr);
++        return 1;
++    }
++    if (llama_page_in_ok(need, need + LLAMA_PAGE_IN_SPARE - 1)) {
++        std::fputs("one byte under the spare is not enough\n", stderr);
++        return 1;
++    }
++    if (llama_parse_mem_available("MemTotal: 8 kB\n")) {
++        std::fputs("MemTotal is not MemAvailable\n", stderr);
++        return 1;
++    }
++    const auto parsed = llama_parse_mem_available("MemTotal: 1 kB\nMemAvailable:   12345 kB\n");
++    if (!parsed || *parsed != 12345ull * 1024ull) {
++        std::fputs("MemAvailable was not read as kibibytes\n", stderr);
++        return 1;
++    }
++    std::vector<uint8_t> pages(5000, 0);
++    pages[0] = 1;
++    pages[4096] = 2;
++    pages[4999] = 4;
++    if (llama_page_touch(pages.data(), pages.size()) != (uint8_t) (1 ^ 2 ^ 4)) {
++        std::fputs("a page touch missed a page\n", stderr);
++        return 1;
++    }
++    if (llama_page_touch(nullptr, 10) != 0) {
++        std::fputs("an empty touch should fold to zero\n", stderr);
++        return 1;
++    }
++    const auto live = llama_mem_available();
++    if (!live || *live == 0) {
++        std::fputs("this host did not report memory it can give out\n", stderr);
++        return 1;
++    }
++    std::puts("page in ok");
++    return 0;
++}
++#endif
+diff --git a/src/llama-shortlist-top.h b/src/llama-shortlist-top.h
+new file mode 100644
+index 0000000..ad45794
+--- /dev/null
++++ b/src/llama-shortlist-top.h
+@@ -0,0 +1,188 @@
++#pragma once
++
++// How many output-head rows decide a sample. Zero means the whole row.
++//
++// A top-k that runs before every sampler that looks at the tail is enough:
++// top-p, min-p, typical and XTC then only see those rows. Penalties, DRY,
++// a grammar, a bias, or a filter that runs first need every logit.
++
++#include <cstdint>
++
++enum llama_shortlist_step : int32_t {
++    LLAMA_SHORTLIST_STEP_PENALTIES   = 1,
++    LLAMA_SHORTLIST_STEP_DRY         = 2,
++    LLAMA_SHORTLIST_STEP_TOP_N_SIGMA = 3,
++    LLAMA_SHORTLIST_STEP_TOP_K       = 4,
++    LLAMA_SHORTLIST_STEP_TYPICAL     = 5,
++    LLAMA_SHORTLIST_STEP_TOP_P       = 6,
++    LLAMA_SHORTLIST_STEP_MIN_P       = 7,
++    LLAMA_SHORTLIST_STEP_XTC         = 8,
++    LLAMA_SHORTLIST_STEP_TEMPERATURE = 9,
++    LLAMA_SHORTLIST_STEP_OTHER       = 10,
++};
++
++struct llama_shortlist_sample {
++    float   temp              = 0.0f;
++    int32_t top_k             = 0;
++    float   top_p             = 1.0f;
++    float   min_p             = 0.0f;
++    float   typ_p             = 1.0f;
++    float   xtc_probability   = 0.0f;
++    float   top_n_sigma       = -1.0f;
++    float   dynatemp_range    = 0.0f;
++    int32_t penalty_last_n    = 0;
++    float   penalty_repeat    = 1.0f;
++    float   penalty_freq      = 0.0f;
++    float   penalty_present   = 0.0f;
++    float   dry_multiplier    = 0.0f;
++    float   dry_base          = 1.75f;
++    int32_t dry_penalty_last_n = 0;
++    int32_t mirostat          = 0;
++    int32_t n_probs           = 0;
++    int32_t reasoning_budget  = -1;
++    float   adaptive_target   = -1.0f;
++    bool    grammar           = false;
++    bool    logit_bias        = false;
++    bool    preserved         = false;
++    bool    backend_sampling  = false;
++    bool    ignore_eos        = false;
++};
++
++inline bool llama_shortlist_penalties_off(const llama_shortlist_sample & s) {
++    return s.penalty_last_n == 0 ||
++        (s.penalty_repeat == 1.0f && s.penalty_freq == 0.0f && s.penalty_present == 0.0f);
++}
++
++inline bool llama_shortlist_dry_off(const llama_shortlist_sample & s) {
++    return s.dry_multiplier == 0.0f || s.dry_base < 1.0f || s.dry_penalty_last_n == 0;
++}
++
++// Steps are the sampler chain, in order. An empty chain is greedy when
++// temperature is not positive, and the whole row otherwise.
++inline int32_t llama_shortlist_sample_k(const llama_shortlist_sample & s, const int32_t * steps, int32_t n_steps) {
++    if (s.n_probs != 0 || s.mirostat != 0 || s.reasoning_budget >= 0 || s.adaptive_target >= 0.0f) {
++        return 0;
++    }
++    if (s.grammar || s.logit_bias || s.preserved || s.backend_sampling || s.ignore_eos) {
++        return 0;
++    }
++    bool saw_top_k = false;
++    bool top_k_on  = false;
++    for (int32_t i = 0; i < n_steps; ++i) {
++        switch (steps[i]) {
++            case LLAMA_SHORTLIST_STEP_PENALTIES:
++                if (!llama_shortlist_penalties_off(s)) {
++                    return 0;
++                }
++                break;
++            case LLAMA_SHORTLIST_STEP_DRY:
++                if (!llama_shortlist_dry_off(s)) {
++                    return 0;
++                }
++                break;
++            case LLAMA_SHORTLIST_STEP_TOP_N_SIGMA:
++                if (s.top_n_sigma > 0.0f) {
++                    return 0;
++                }
++                break;
++            case LLAMA_SHORTLIST_STEP_TOP_K:
++                saw_top_k = true;
++                top_k_on  = s.top_k > 0;
++                break;
++            case LLAMA_SHORTLIST_STEP_TOP_P:
++                if (!saw_top_k && s.top_p < 1.0f) {
++                    return 0;
++                }
++                break;
++            case LLAMA_SHORTLIST_STEP_MIN_P:
++                if (!saw_top_k && s.min_p > 0.0f) {
++                    return 0;
++                }
++                break;
++            case LLAMA_SHORTLIST_STEP_TYPICAL:
++                if (!saw_top_k && s.typ_p < 1.0f) {
++                    return 0;
++                }
++                break;
++            case LLAMA_SHORTLIST_STEP_XTC:
++                if (!saw_top_k && s.xtc_probability > 0.0f) {
++                    return 0;
++                }
++                break;
++            case LLAMA_SHORTLIST_STEP_TEMPERATURE:
++                if (!saw_top_k && s.dynatemp_range != 0.0f) {
++                    return 0;
++                }
++                break;
++            default:
++                return 0;
++        }
++    }
++    if (s.temp <= 0.0f) {
++        return 1;
++    }
++    if (top_k_on) {
++        return s.top_k;
++    }
++    return 0;
++}
++
++#ifdef LLAMA_SHORTLIST_TOP_TEST
++#include <cstdio>
++int main() {
++    const int32_t chain[] = {
++        LLAMA_SHORTLIST_STEP_PENALTIES,
++        LLAMA_SHORTLIST_STEP_DRY,
++        LLAMA_SHORTLIST_STEP_TOP_N_SIGMA,
++        LLAMA_SHORTLIST_STEP_TOP_K,
++        LLAMA_SHORTLIST_STEP_TYPICAL,
++        LLAMA_SHORTLIST_STEP_TOP_P,
++        LLAMA_SHORTLIST_STEP_MIN_P,
++        LLAMA_SHORTLIST_STEP_XTC,
++        LLAMA_SHORTLIST_STEP_TEMPERATURE,
++    };
++    llama_shortlist_sample s;
++    s.temp = 0.8f;
++    s.top_k = 40;
++    s.top_p = 0.95f;
++    s.min_p = 0.05f;
++    s.penalty_last_n = 64;
++    s.dry_base = 1.75f;
++    s.dry_penalty_last_n = 64;
++    if (llama_shortlist_sample_k(s, chain, 9) != 40) {
++        std::fputs("default sampling is the top 40 rows\n", stderr);
++        return 1;
++    }
++    s.temp = 0.0f;
++    if (llama_shortlist_sample_k(s, chain, 9) != 1) {
++        std::fputs("temperature zero is the one best row\n", stderr);
++        return 1;
++    }
++    s.temp = 0.8f;
++    s.dry_multiplier = 0.8f;
++    if (llama_shortlist_sample_k(s, chain, 9) != 0) {
++        std::fputs("a penalty needs the whole row\n", stderr);
++        return 1;
++    }
++    s.dry_multiplier = 0.0f;
++    s.top_k = 0;
++    if (llama_shortlist_sample_k(s, chain, 9) != 0) {
++        std::fputs("top-p over the whole vocabulary needs every row\n", stderr);
++        return 1;
++    }
++    s.top_k = 40;
++    const int32_t early_p[] = { LLAMA_SHORTLIST_STEP_TOP_P, LLAMA_SHORTLIST_STEP_TOP_K };
++    if (llama_shortlist_sample_k(s, early_p, 2) != 0) {
++        std::fputs("top-p before top-k needs the whole row\n", stderr);
++        return 1;
++    }
++    s.grammar = true;
++    const int32_t just_k[] = { LLAMA_SHORTLIST_STEP_TOP_K };
++    if (llama_shortlist_sample_k(s, just_k, 1) != 0) {
++        std::fputs("a grammar needs the whole row\n", stderr);
++        return 1;
++    }
++    std::puts("shortlist top ok");
++    return 0;
++}
++#endif
+diff --git a/src/llama-shortlist.cpp b/src/llama-shortlist.cpp
+new file mode 100644
+index 0000000..33c546d
+--- /dev/null
++++ b/src/llama-shortlist.cpp
+@@ -0,0 +1,730 @@
++// CPU output-head shortlist, from Kinetic's head/compact.rs.
++//
++// A Q4_K copy of a Q6_K or Q8_0 output matrix bounds every logit. Exact scores
++// come from ggml's own vec_dot, so a logit that is computed matches the CPU
++// GEMV bit for bit. Rows that cannot reach the current best are -inf.
++//
++// k == 1 keeps a set that contains the greedy winner. k > 1 keeps a set that
++// contains the k highest logits, which is enough when the sampler cuts to
++// those rows before anything else reads the tail. Penalties, a grammar, and
++// logprobs still pass k == 0, and that writes every logit through the same
++// vec_dot.
++//
++// The custom op is installed only for a single token whose weight buffer is
++// host memory. A GPU head, or a multi-token GEMM, stays ggml_mul_mat.
++
++#include "llama-shortlist.h"
++
++#include "llama-context.h"
++#include "llama-impl.h"
++#include "llama-model.h"
++
++#include "ggml-quants.h"
++#include "ggml-cpu/quants.h"
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <new>
++#include <queue>
++#include <vector>
++
++namespace {
++
++static bool shortlist_enabled() {
++    static const bool on = []() {
++        const char * e = std::getenv("LLAMA_SHORTLIST");
++        return e == nullptr || e[0] == '\0' || e[0] == '1';
++    }();
++    return on;
++}
++
++static float round_up(double v) {
++    const float f = (float) v;
++    if ((double) f < v) {
++        return std::nextafter(f, INFINITY);
++    }
++    return f;
++}
++
++static uint8_t round_bits(float v, int hi) {
++    int q = (int) std::round(v);
++    if (q < 0) {
++        q = 0;
++    }
++    if (q > hi) {
++        q = hi;
++    }
++    return (uint8_t) q;
++}
++
++// Kinetic quantize_block. One Q4_K super-block, min/max per 32 values.
++// Returns the sum of (d*sc*q + dmin*m)^2, the magnitudes the copy kernel rounds.
++static double quantize_q4_block(const float * src, block_q4_K * y) {
++    float scale[8];
++    float mn[8];
++    for (int s = 0; s < 8; ++s) {
++        const float * g = src + 32 * s;
++        float lo = g[0];
++        float hi = g[0];
++        for (int i = 1; i < 32; ++i) {
++            lo = std::min(lo, g[i]);
++            hi = std::max(hi, g[i]);
++        }
++        scale[s] = (hi - lo) / 15.f;
++        mn[s]    = -lo;
++    }
++    float max_s = scale[0];
++    float max_m = mn[0];
++    for (int s = 1; s < 8; ++s) {
++        max_s = std::max(max_s, scale[s]);
++        max_m = std::max(max_m, mn[s]);
++    }
++    const float d    = ggml_fp16_to_fp32(ggml_fp32_to_fp16(max_s / 63.f));
++    const float dmin = ggml_fp16_to_fp32(ggml_fp32_to_fp16(max_m / 63.f));
++
++    uint8_t sc[8];
++    uint8_t m[8];
++    for (int s = 0; s < 8; ++s) {
++        sc[s] = d    > 0.f ? round_bits(scale[s] / d,    63) : 0;
++        m[s]  = dmin > 0.f ? round_bits(mn[s]    / dmin, 63) : 0;
++    }
++
++    std::memset(y, 0, sizeof(*y));
++    y->d    = ggml_fp32_to_fp16(d);
++    y->dmin = ggml_fp32_to_fp16(dmin);
++    for (int j = 0; j < 4; ++j) {
++        y->scales[j]     = (uint8_t) (sc[j] | ((sc[j + 4] >> 4) << 6));
++        y->scales[j + 4] = (uint8_t) (m[j]  | ((m[j + 4]  >> 4) << 6));
++        y->scales[j + 8] = (uint8_t) ((sc[j + 4] & 0xF) | ((m[j + 4] & 0xF) << 4));
++    }
++
++    double spread = 0.0;
++    for (int j = 0; j < 4; ++j) {
++        for (int l = 0; l < 32; ++l) {
++            const auto qn = [&](int s, float v) -> uint8_t {
++                const float step   = d * (float) sc[s];
++                const float offset = dmin * (float) m[s];
++                uint8_t q = 0;
++                if (step > 0.f) {
++                    q = round_bits((v + offset) / step, 15);
++                }
++                const double mag = (double) step * (double) q + (double) offset;
++                spread += mag * mag;
++                return q;
++            };
++            const uint8_t lo = qn(2 * j,     src[64 * j + l]);
++            const uint8_t hi = qn(2 * j + 1, src[64 * j + 32 + l]);
++            y->qs[32 * j + l] = (uint8_t) (lo | (hi << 4));
++        }
++    }
++    return spread;
++}
++
++static bool bits_equal(float a, float b) {
++    uint32_t xa, xb;
++    std::memcpy(&xa, &a, sizeof(xa));
++    std::memcpy(&xb, &b, sizeof(xb));
++    return xa == xb;
++}
++
++struct spin_barrier {
++    std::atomic<uint64_t> count{0};
++
++    void wait(int nth) {
++        if (nth <= 1) {
++            return;
++        }
++        const uint64_t n = (uint64_t) nth;
++        const uint64_t ticket = count.fetch_add(1, std::memory_order_acq_rel);
++        const uint64_t target = (ticket / n + 1) * n;
++        while (count.load(std::memory_order_acquire) < target) {
++        }
++    }
++};
++
++} // namespace
++
++struct llama_shortlist {
++    ggml_type type = GGML_TYPE_COUNT;
++    int64_t n_embd  = 0;
++    int64_t n_vocab = 0;
++    int64_t n_blocks = 0;
++    double slack = 0.0;
++    bool ok = false;
++
++    std::atomic<int32_t> k{0};
++
++    std::vector<block_q4_K> copy;
++    struct radii {
++        float head;
++        float copy;
++        float spread;
++    };
++    std::vector<radii> rad;
++
++    std::vector<uint8_t> q8k;
++    std::vector<uint8_t> q80;
++    std::vector<float>   approx;
++    std::vector<float>   exact;
++    std::vector<uint8_t> scored;
++
++    spin_barrier bar;
++    int    mode = 0;
++    double act_h = 0;
++    double act_gap = 0;
++    double act_c = 0;
++    double floor_logit = 0;
++
++    bool build_from(ggml_type wtype, const uint8_t * data, size_t stride, int64_t vocab, int64_t embd);
++    void logits_one(const uint8_t * wdata, size_t stride, const float * x, int32_t top, float * dst, int ith, int nth);
++    bool self_check(const uint8_t * data, size_t stride);
++
++    float dot_head(const uint8_t * wrow, const uint8_t * act) const {
++        float s = 0.f;
++        const int n = (int) n_embd;
++        if (type == GGML_TYPE_Q6_K) {
++            ggml_vec_dot_q6_K_q8_K(n, &s, 0, wrow, 0, act, 0, 1);
++        } else {
++            ggml_vec_dot_q8_0_q8_0(n, &s, 0, wrow, 0, act, 0, 1);
++        }
++        return s;
++    }
++
++    float dot_copy(const block_q4_K * row, const uint8_t * act) const {
++        float s = 0.f;
++        ggml_vec_dot_q4_K_q8_K((int) n_embd, &s, 0, row, 0, act, 0, 1);
++        return s;
++    }
++};
++
++static double q8k_at(const block_q8_K * b, int64_t i) {
++    const block_q8_K & blk = b[i / QK_K];
++    return (double) blk.d * (double) blk.qs[i % QK_K];
++}
++
++static double q80_at(const block_q8_0 * b, int64_t i) {
++    const block_q8_0 & blk = b[i / QK8_0];
++    return (double) ggml_fp16_to_fp32(blk.d) * (double) blk.qs[i % QK8_0];
++}
++
++static double norm_up(double sumsq) {
++    return std::sqrt(sumsq) * (1.0 + 1e-9);
++}
++
++bool llama_shortlist::build_from(ggml_type wtype, const uint8_t * data, size_t stride, int64_t vocab, int64_t embd) {
++    if (data == nullptr || vocab <= 0 || embd <= 0 || embd > INT32_MAX) {
++        return false;
++    }
++    if ((wtype != GGML_TYPE_Q6_K && wtype != GGML_TYPE_Q8_0) || (embd % QK_K) != 0) {
++        return false;
++    }
++    static_assert(sizeof(block_q4_K) == 144, "Q4_K block is 144 bytes");
++
++    type     = wtype;
++    n_vocab  = vocab;
++    n_embd   = embd;
++    n_blocks = embd / QK_K;
++    slack    = (double) (embd + 8) * std::ldexp(1.0, -23);
++
++    copy.resize((size_t) (n_vocab * n_blocks));
++    rad.resize((size_t) n_vocab);
++    q8k.resize((size_t) n_blocks * sizeof(block_q8_K));
++    if (type == GGML_TYPE_Q8_0) {
++        q80.resize((size_t) (n_embd / QK8_0) * sizeof(block_q8_0));
++    }
++    approx.resize((size_t) n_vocab);
++    exact.resize((size_t) n_vocab);
++    scored.resize((size_t) n_vocab);
++
++    std::vector<float> dense((size_t) n_embd);
++    std::vector<float> copied((size_t) n_embd);
++    for (int64_t r = 0; r < n_vocab; ++r) {
++        const uint8_t * row = data + (size_t) r * stride;
++        if (type == GGML_TYPE_Q6_K) {
++            dequantize_row_q6_K((const block_q6_K *) row, dense.data(), n_embd);
++        } else {
++            dequantize_row_q8_0((const block_q8_0 *) row, dense.data(), n_embd);
++        }
++        double spread = 0.0;
++        for (int64_t b = 0; b < n_blocks; ++b) {
++            spread += quantize_q4_block(dense.data() + b * QK_K, &copy[(size_t) (r * n_blocks + b)]);
++        }
++        dequantize_row_q4_K(&copy[(size_t) (r * n_blocks)], copied.data(), n_embd);
++
++        double err2 = 0.0;
++        double w2 = 0.0;
++        double c2 = 0.0;
++        for (int64_t i = 0; i < n_embd; ++i) {
++            const double dw = (double) dense[(size_t) i] - (double) copied[(size_t) i];
++            err2 += dw * dw;
++            w2   += (double) dense[(size_t) i] * (double) dense[(size_t) i];
++            c2   += (double) copied[(size_t) i] * (double) copied[(size_t) i];
++        }
++        rad[(size_t) r].head   = round_up(std::sqrt(err2) + slack * std::sqrt(w2));
++        rad[(size_t) r].copy   = round_up(std::sqrt(c2));
++        rad[(size_t) r].spread = round_up(std::sqrt(spread));
++    }
++
++    if (!self_check(data, stride)) {
++        copy.clear();
++        rad.clear();
++        q8k.clear();
++        q80.clear();
++        approx.clear();
++        exact.clear();
++        scored.clear();
++        LLAMA_LOG_WARN("%s: self-check failed; output head stays a full matmul\n", __func__);
++        return false;
++    }
++
++    ok = true;
++    const double mib = (double) copy.size() * sizeof(block_q4_K) / (1024.0 * 1024.0);
++    LLAMA_LOG_INFO("%s: CPU output shortlist %s, %lld x %lld, copy %.1f MiB\n",
++            __func__, ggml_type_name(type), (long long) n_vocab, (long long) n_embd, mib);
++    return true;
++}
++
++void llama_shortlist::logits_one(
++        const uint8_t * wdata, size_t stride, const float * x, int32_t top,
++        float * dst, int ith, int nth) {
++    if (nth < 1) {
++        nth = 1;
++    }
++    if (ith == 0) {
++        quantize_row_q8_K(x, q8k.data(), n_embd);
++        const block_q8_K * xk = (const block_q8_K *) q8k.data();
++        double xh2 = 0.0;
++        double xc2 = 0.0;
++        double gap2 = 0.0;
++        if (type == GGML_TYPE_Q6_K) {
++            for (int64_t i = 0; i < n_embd; ++i) {
++                const double v = q8k_at(xk, i);
++                xh2 += v * v;
++            }
++            xc2 = xh2;
++        } else {
++            quantize_row_q8_0(x, q80.data(), n_embd);
++            const block_q8_0 * x0 = (const block_q8_0 *) q80.data();
++            for (int64_t i = 0; i < n_embd; ++i) {
++                const double h = q80_at(x0, i);
++                const double c = q8k_at(xk, i);
++                xh2  += h * h;
++                xc2  += c * c;
++                gap2 += (h - c) * (h - c);
++            }
++        }
++        act_h   = norm_up(xh2);
++        act_gap = norm_up(gap2);
++        act_c   = slack * norm_up(xc2);
++        const bool finite = std::isfinite(act_h) && std::isfinite(act_gap) && std::isfinite(act_c);
++        // The first k rows already cost as much as the cutoff allows.
++        mode = (top >= 1 && (int64_t) top * 4 <= n_vocab && finite) ? 1 : 0;
++    }
++    bar.wait(nth);
++
++    const uint8_t * act = type == GGML_TYPE_Q6_K ? q8k.data() : q80.data();
++    const int64_t i0 = n_vocab * ith / nth;
++    const int64_t i1 = n_vocab * (ith + 1) / nth;
++
++    auto write_full = [&]() {
++        for (int64_t i = i0; i < i1; ++i) {
++            dst[i] = dot_head(wdata + (size_t) i * stride, act);
++        }
++    };
++
++    if (mode == 0) {
++        write_full();
++        bar.wait(nth);
++        return;
++    }
++
++    for (int64_t i = i0; i < i1; ++i) {
++        approx[(size_t) i] = dot_copy(&copy[(size_t) (i * n_blocks)], q8k.data());
++    }
++    bar.wait(nth);
++
++    if (ith == 0) {
++        // Highest approximate rows, equal scores keeping the lower index.
++        // The worst of them sits at the front of the queue.
++        struct cand {
++            float   score;
++            int32_t index;
++        };
++        struct worst_on_top {
++            bool operator()(const cand & a, const cand & b) const {
++                if (a.score != b.score) {
++                    return a.score > b.score;
++                }
++                return a.index < b.index;
++            }
++        };
++        std::priority_queue<cand, std::vector<cand>, worst_on_top> best;
++        for (int64_t i = 0; i < n_vocab; ++i) {
++            const cand c{ approx[(size_t) i], (int32_t) i };
++            if (!std::isfinite(c.score)) {
++                continue;
++            }
++            if ((int32_t) best.size() < top) {
++                best.push(c);
++                continue;
++            }
++            const cand worst = best.top();
++            const bool better = c.score > worst.score || (c.score == worst.score && c.index < worst.index);
++            if (better) {
++                best.pop();
++                best.push(c);
++            }
++        }
++        std::memset(scored.data(), 0, scored.size());
++        bool finite_exact = !best.empty();
++        bool have_floor = false;
++        while (!best.empty()) {
++            const cand c = best.top();
++            best.pop();
++            const float score = dot_head(wdata + (size_t) c.index * stride, act);
++            if (!std::isfinite(score)) {
++                finite_exact = false;
++                break;
++            }
++            exact[(size_t) c.index] = score;
++            scored[(size_t) c.index] = 1;
++            if (!have_floor || (double) score < floor_logit) {
++                floor_logit = (double) score;
++                have_floor = true;
++            }
++        }
++        if (!finite_exact) {
++            mode = 0;
++        }
++    }
++    bar.wait(nth);
++
++    if (mode == 0) {
++        write_full();
++        bar.wait(nth);
++        return;
++    }
++
++    for (int64_t i = i0; i < i1; ++i) {
++        if (scored[(size_t) i]) {
++            continue;
++        }
++        const radii & rad_i = rad[(size_t) i];
++        const double bound = (double) approx[(size_t) i]
++            + (double) rad_i.head * act_h
++            + (double) rad_i.copy * act_gap
++            + (double) rad_i.spread * act_c;
++        // A NaN bound keeps the row. Kinetic rejects only a bound strictly below the floor.
++        if (!(bound < floor_logit)) {
++            exact[(size_t) i] = dot_head(wdata + (size_t) i * stride, act);
++            scored[(size_t) i] = 1;
++        }
++    }
++    bar.wait(nth);
++
++    if (ith == 0) {
++        int64_t n_kept = 0;
++        for (int64_t i = 0; i < n_vocab; ++i) {
++            n_kept += scored[(size_t) i] ? 1 : 0;
++        }
++        if (n_kept * 4 > n_vocab) {
++            mode = 0;
++        }
++    }
++    bar.wait(nth);
++
++    if (mode == 0) {
++        write_full();
++        bar.wait(nth);
++        return;
++    }
++
++    for (int64_t i = i0; i < i1; ++i) {
++        dst[i] = scored[(size_t) i] ? exact[(size_t) i] : -INFINITY;
++    }
++    bar.wait(nth);
++}
++
++bool llama_shortlist::self_check(const uint8_t * data, size_t stride) {
++    std::vector<float> x((size_t) n_embd);
++    std::vector<float> full((size_t) n_vocab);
++    std::vector<float> got((size_t) n_vocab);
++    const int nvec = 3;
++    for (int v = 0; v < nvec; ++v) {
++        for (int64_t i = 0; i < n_embd; ++i) {
++            if (v == 0) {
++                x[(size_t) i] = 0.1f;
++            } else if (v == 1) {
++                const int pattern = (int) ((i * 17 + 3) % 64);
++                x[(size_t) i] = 0.02f * (float) pattern - 0.5f;
++            } else {
++                x[(size_t) i] = 0.02f * (float) ((i * 37) % 101) - 1.f;
++            }
++        }
++        logits_one(data, stride, x.data(), 0, full.data(), 0, 1);
++        logits_one(data, stride, x.data(), 1, got.data(), 0, 1);
++
++        int64_t arg = 0;
++        for (int64_t i = 1; i < n_vocab; ++i) {
++            if (full[(size_t) i] > full[(size_t) arg]) {
++                arg = i;
++            }
++        }
++        const float winner = full[(size_t) arg];
++        for (int64_t i = 0; i < n_vocab; ++i) {
++            if (std::isfinite(got[(size_t) i])) {
++                if (!bits_equal(got[(size_t) i], full[(size_t) i])) {
++                    return false;
++                }
++            } else if (!(full[(size_t) i] < winner)) {
++                return false;
++            }
++        }
++        if (!std::isfinite(got[(size_t) arg]) || !bits_equal(got[(size_t) arg], winner)) {
++            return false;
++        }
++        if (n_vocab < 4) {
++            continue;
++        }
++        logits_one(data, stride, x.data(), 4, got.data(), 0, 1);
++        std::vector<float> order(full.begin(), full.end());
++        std::nth_element(order.begin(), order.begin() + 3, order.end(), std::greater<float>());
++        const float kth = order[3];
++        for (int64_t i = 0; i < n_vocab; ++i) {
++            if (std::isfinite(got[(size_t) i])) {
++                if (!bits_equal(got[(size_t) i], full[(size_t) i])) {
++                    return false;
++                }
++            } else if (!(full[(size_t) i] < kth)) {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++static void shortlist_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
++    auto * s = (llama_shortlist *) userdata;
++    const struct ggml_tensor * w = dst->src[0];
++    const struct ggml_tensor * x = dst->src[1];
++    if (s == nullptr || w == nullptr || x == nullptr || w->data == nullptr || x->data == nullptr) {
++        return;
++    }
++    if (dst->ne[0] != s->n_vocab || x->ne[0] != s->n_embd) {
++        return;
++    }
++    const int32_t top = s->k.load(std::memory_order_acquire);
++    const int64_t n_tokens = x->ne[1] * x->ne[2] * x->ne[3];
++    for (int64_t t = 0; t < n_tokens; ++t) {
++        const float * row = (const float *) ((const char *) x->data + t * x->nb[1]);
++        float * y = (float *) ((char *) dst->data + t * dst->nb[1]);
++        s->logits_one((const uint8_t *) w->data, w->nb[1], row, top, y, ith, nth);
++    }
++}
++
++static std::mutex g_shortlist_mu;
++
++void llama_shortlist_free(llama_shortlist * s) {
++    delete s;
++}
++
++void llama_shortlist_set_k(llama_shortlist * s, int32_t k) {
++    if (s == nullptr || !s->ok) {
++        return;
++    }
++    s->k.store(k > 0 ? k : 0, std::memory_order_release);
++}
++
++struct ggml_tensor * llama_shortlist_mul(
++        struct ggml_context * ctx,
++        const struct llama_model & model,
++        struct ggml_tensor * w,
++        struct ggml_tensor * cur) {
++    if (!shortlist_enabled() || w == nullptr || cur == nullptr || w != model.output) {
++        return nullptr;
++    }
++    if (model.output_b != nullptr || model.output_s != nullptr) {
++        return nullptr;
++    }
++    if (w->type != GGML_TYPE_Q6_K && w->type != GGML_TYPE_Q8_0) {
++        return nullptr;
++    }
++    if (w->ne[2] != 1 || w->ne[3] != 1 || cur->type != GGML_TYPE_F32) {
++        return nullptr;
++    }
++    if (cur->ne[0] != w->ne[0] || cur->ne[1] * cur->ne[2] * cur->ne[3] != 1) {
++        return nullptr;
++    }
++    if ((w->ne[0] % QK_K) != 0 || w->data == nullptr || w->buffer == nullptr) {
++        return nullptr;
++    }
++    if (!ggml_backend_buffer_is_host(w->buffer)) {
++        return nullptr;
++    }
++    if (w->nb[0] != ggml_type_size(w->type) || w->nb[1] < (size_t) ggml_row_size(w->type, w->ne[0])) {
++        return nullptr;
++    }
++    if (cur->nb[0] != sizeof(float)) {
++        return nullptr;
++    }
++
++    std::lock_guard<std::mutex> lock(g_shortlist_mu);
++    if (model.output_shortlist == nullptr) {
++        llama_shortlist * built = nullptr;
++        try {
++            built = new llama_shortlist();
++            built->build_from(w->type, (const uint8_t *) w->data, w->nb[1], w->ne[1], w->ne[0]);
++        } catch (const std::bad_alloc &) {
++            delete built;
++            built = new llama_shortlist();
++            LLAMA_LOG_WARN("%s: shortlist allocation failed; output head stays a full matmul\n", __func__);
++        }
++        model.output_shortlist = built;
++    }
++    llama_shortlist * s = model.output_shortlist;
++    if (s == nullptr || !s->ok) {
++        return nullptr;
++    }
++
++    struct ggml_tensor * args[2] = { w, cur };
++    return ggml_custom_4d(
++            ctx, GGML_TYPE_F32, w->ne[1], cur->ne[1], cur->ne[2], cur->ne[3],
++            args, 2, shortlist_op, GGML_N_TASKS_MAX, s);
++}
++
++// Not part of the library. Rebuild this file with -DLLAMA_SHORTLIST_TEST and link ggml-cpu, ggml, and ggml-base.
++#ifdef LLAMA_SHORTLIST_TEST
++#include <cstdio>
++#include <cstdarg>
++#include <random>
++#include <thread>
++
++void llama_log_internal(ggml_log_level level, const char * format, ...) {
++    (void) level;
++    va_list ap;
++    va_start(ap, format);
++    std::vfprintf(stderr, format, ap);
++    va_end(ap);
++}
++
++static int run_case(ggml_type type, uint32_t seed) {
++    const int64_t n_vocab = 128;
++    const int64_t n_embd = 512;
++    const size_t row_bytes = ggml_row_size(type, n_embd);
++    std::vector<uint8_t> packed((size_t) n_vocab * row_bytes);
++    std::vector<float> dense((size_t) n_embd);
++    std::mt19937 rng(seed);
++    std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
++    for (int64_t r = 0; r < n_vocab; ++r) {
++        for (int64_t i = 0; i < n_embd; ++i) {
++            dense[(size_t) i] = dist(rng);
++        }
++        if (type == GGML_TYPE_Q6_K) {
++            quantize_row_q6_K(dense.data(), packed.data() + (size_t) r * row_bytes, n_embd);
++        } else {
++            quantize_row_q8_0(dense.data(), packed.data() + (size_t) r * row_bytes, n_embd);
++        }
++    }
++
++    llama_shortlist s;
++    if (!s.build_from(type, packed.data(), row_bytes, n_vocab, n_embd)) {
++        std::fprintf(stderr, "build failed for %s\n", ggml_type_name(type));
++        return 1;
++    }
++
++    std::vector<float> x((size_t) n_embd);
++    std::vector<float> full((size_t) n_vocab);
++    std::vector<float> got((size_t) n_vocab);
++    for (int trial = 0; trial < 16; ++trial) {
++        for (int64_t i = 0; i < n_embd; ++i) {
++            x[(size_t) i] = dist(rng);
++        }
++        s.logits_one(packed.data(), row_bytes, x.data(), 0, full.data(), 0, 1);
++        std::vector<uint8_t> q8((size_t) (n_embd / QK_K) * sizeof(block_q8_K));
++        std::vector<uint8_t> q0;
++        quantize_row_q8_K(x.data(), q8.data(), n_embd);
++        if (type == GGML_TYPE_Q8_0) {
++            q0.resize((size_t) (n_embd / QK8_0) * sizeof(block_q8_0));
++            quantize_row_q8_0(x.data(), q0.data(), n_embd);
++        }
++        for (int64_t r = 0; r < n_vocab; ++r) {
++            float sr = 0.f;
++            if (type == GGML_TYPE_Q6_K) {
++                ggml_vec_dot_q6_K_q8_K((int) n_embd, &sr, 0, packed.data() + (size_t) r * row_bytes, 0, q8.data(), 0, 1);
++            } else {
++                ggml_vec_dot_q8_0_q8_0((int) n_embd, &sr, 0, packed.data() + (size_t) r * row_bytes, 0, q0.data(), 0, 1);
++            }
++            if (!bits_equal(sr, full[(size_t) r])) {
++                std::fprintf(stderr, "%s trial %d row %lld full dot mismatch\n",
++                        ggml_type_name(type), trial, (long long) r);
++                return 1;
++            }
++        }
++        s.logits_one(packed.data(), row_bytes, x.data(), 1, got.data(), 0, 1);
++        int64_t arg = 0;
++        int kept = 0;
++        for (int64_t i = 1; i < n_vocab; ++i) {
++            if (full[(size_t) i] > full[(size_t) arg]) {
++                arg = i;
++            }
++        }
++        const float winner = full[(size_t) arg];
++        for (int64_t i = 0; i < n_vocab; ++i) {
++            if (std::isfinite(got[(size_t) i])) {
++                ++kept;
++                if (!bits_equal(got[(size_t) i], full[(size_t) i])) {
++                    std::fprintf(stderr, "%s trial %d row %lld bit mismatch\n",
++                            ggml_type_name(type), trial, (long long) i);
++                    return 1;
++                }
++            } else if (!(full[(size_t) i] < winner)) {
++                std::fprintf(stderr, "%s trial %d dropped row %lld (full %.8g winner %.8g)\n",
++                        ggml_type_name(type), trial, (long long) i, full[(size_t) i], winner);
++                return 1;
++            }
++        }
++        if (!bits_equal(got[(size_t) arg], winner)) {
++            std::fprintf(stderr, "%s trial %d argmax mismatch\n", ggml_type_name(type), trial);
++            return 1;
++        }
++        std::fprintf(stderr, "%s trial %d kept %d/%lld\n",
++                ggml_type_name(type), trial, kept, (long long) n_vocab);
++    }
++
++    std::vector<float> par((size_t) n_vocab);
++    const int nth = 4;
++    std::vector<std::thread> threads;
++    threads.reserve(nth);
++    for (int ith = 0; ith < nth; ++ith) {
++        threads.emplace_back([&, ith]() {
++            s.logits_one(packed.data(), row_bytes, x.data(), 1, par.data(), ith, nth);
++        });
++    }
++    for (auto & th : threads) {
++        th.join();
++    }
++    for (int64_t i = 0; i < n_vocab; ++i) {
++        if (!bits_equal(par[(size_t) i], got[(size_t) i])) {
++            std::fprintf(stderr, "%s parallel mismatch at %lld\n", ggml_type_name(type), (long long) i);
++            return 1;
++        }
++    }
++    return 0;
++}
++
++int main() {
++    int rc = 0;
++    rc |= run_case(GGML_TYPE_Q6_K, 1);
++    rc |= run_case(GGML_TYPE_Q8_0, 2);
++    if (rc == 0) {
++        std::fprintf(stderr, "shortlist ok\n");
++    }
++    return rc;
++}
++#endif
+diff --git a/src/llama-shortlist.h b/src/llama-shortlist.h
+new file mode 100644
+index 0000000..36fc5db
+--- /dev/null
++++ b/src/llama-shortlist.h
+@@ -0,0 +1,21 @@
++#pragma once
++
++#include "llama.h"
++
++struct ggml_context;
++struct ggml_tensor;
++struct llama_model;
++struct llama_shortlist;
++
++void llama_shortlist_free(llama_shortlist * s);
++
++// k > 0 keeps a set that contains the k highest logits. k <= 0 writes the full head.
++void llama_shortlist_set_k(llama_shortlist * s, int32_t k);
++
++// Output-head matmul for a host Q6_K / Q8_0 weight, or nullptr when this
++// product must stay ggml_mul_mat (GPU weight, LoRA, scale, bias, or a batch).
++struct ggml_tensor * llama_shortlist_mul(
++        struct ggml_context * ctx,
++        const struct llama_model & model,
++        struct ggml_tensor * w,
++        struct ggml_tensor * cur);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 21d1640..3548fb3 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -28,6 +28,7 @@
+ #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
+ #include "llama-mark-grid.h"
+ #include "llama-model.h"
++#include "llama-shortlist-top.h"
+ #include "log.h"
+ #include "sampling.h"
+ #include "speculative.h"
+@@ -71,6 +72,58 @@ static int32_t mark_grid_from_every(int32_t every, bool needs_mark, size_t recur
+     return every > 0 ? every : 0;
+ }
+ 
++// -inf outside the greedy winner is exact only when nothing downstream
++// looks at the tail. Repeat penalty, grammar, logit bias, and logprobs do.
++static int32_t shortlist_step(enum common_sampler_type t) {
++    switch (t) {
++        case COMMON_SAMPLER_TYPE_PENALTIES:   return LLAMA_SHORTLIST_STEP_PENALTIES;
++        case COMMON_SAMPLER_TYPE_DRY:         return LLAMA_SHORTLIST_STEP_DRY;
++        case COMMON_SAMPLER_TYPE_TOP_N_SIGMA: return LLAMA_SHORTLIST_STEP_TOP_N_SIGMA;
++        case COMMON_SAMPLER_TYPE_TOP_K:       return LLAMA_SHORTLIST_STEP_TOP_K;
++        case COMMON_SAMPLER_TYPE_TYPICAL_P:   return LLAMA_SHORTLIST_STEP_TYPICAL;
++        case COMMON_SAMPLER_TYPE_TOP_P:       return LLAMA_SHORTLIST_STEP_TOP_P;
++        case COMMON_SAMPLER_TYPE_MIN_P:       return LLAMA_SHORTLIST_STEP_MIN_P;
++        case COMMON_SAMPLER_TYPE_XTC:         return LLAMA_SHORTLIST_STEP_XTC;
++        case COMMON_SAMPLER_TYPE_TEMPERATURE: return LLAMA_SHORTLIST_STEP_TEMPERATURE;
++        default:                              return LLAMA_SHORTLIST_STEP_OTHER;
++    }
++}
++
++// Rows whose exact logits decide this sample. Zero keeps the whole head.
++static int32_t shortlist_k_for(const common_params_sampling & s) {
++    llama_shortlist_sample sample;
++    sample.temp               = s.temp;
++    sample.top_k              = s.top_k;
++    sample.top_p              = s.top_p;
++    sample.min_p              = s.min_p;
++    sample.typ_p              = s.typ_p;
++    sample.xtc_probability    = s.xtc_probability;
++    sample.top_n_sigma        = s.top_n_sigma;
++    sample.dynatemp_range     = s.dynatemp_range;
++    sample.penalty_last_n     = s.penalty_last_n;
++    sample.penalty_repeat     = s.penalty_repeat;
++    sample.penalty_freq       = s.penalty_freq;
++    sample.penalty_present    = s.penalty_present;
++    sample.dry_multiplier     = s.dry_multiplier;
++    sample.dry_base           = s.dry_base;
++    sample.dry_penalty_last_n = s.dry_penalty_last_n;
++    sample.mirostat           = s.mirostat;
++    sample.n_probs            = s.n_probs;
++    sample.reasoning_budget   = s.reasoning_budget_tokens;
++    sample.adaptive_target    = s.adaptive_target;
++    sample.grammar            = !s.grammar.empty();
++    sample.logit_bias         = !s.logit_bias.empty();
++    sample.preserved          = !s.preserved_tokens.empty();
++    sample.backend_sampling   = s.backend_sampling;
++    sample.ignore_eos         = s.ignore_eos;
++    std::vector<int32_t> steps;
++    steps.reserve(s.samplers.size());
++    for (enum common_sampler_type t : s.samplers) {
++        steps.push_back(shortlist_step(t));
++    }
++    return llama_shortlist_sample_k(sample, steps.data(), (int32_t) steps.size());
++}
++
+ static uint64_t prompt_logits_hash_tokens(const server_tokens & tokens, int32_t n) {
+     uint64_t h = llama_prompt_logits_fnv_init();
+     for (int32_t i = 0; i < n; ++i) {
+@@ -6334,8 +6387,47 @@ private:
+ 
+         // yield to the queue, so we can still handle metrics tasks while decoding
+         // note: the sync is done here too, so that the wait is also covered by the yield
++        int32_t shortlist_k = 0;
++        {
++            bool any_output = false;
++            bool full = false;
++            int32_t need = 0;
++            for (int i = off; i < off + batch.view.size(); ++i) {
++                if (!batch.tokens[i].output) {
++                    continue;
++                }
++                any_output = true;
++                const server_slot * out_slot = nullptr;
++                for (const auto & s : slots) {
++                    if (s.id == batch.tokens[i].id_slot) {
++                        out_slot = &s;
++                        break;
++                    }
++                }
++                if (out_slot == nullptr || !out_slot->task) {
++                    full = true;
++                    break;
++                }
++                const int32_t k = shortlist_k_for(out_slot->task->params.sampling);
++                if (k <= 0) {
++                    full = true;
++                    break;
++                }
++                need = std::max(need, k);
++            }
++            if (any_output && !full) {
++                shortlist_k = need;
++            }
++        }
++
+         int ret = 0;
+         queue_tasks.yield_to_queue([&]() {
++            // Cleared after synchronize: the worker may still be reading k until then.
++            struct reset_shortlist {
++                llama_context * ctx;
++                ~reset_shortlist() { llama_set_shortlist_k(ctx, 0); }
++            } reset{ctx_tgt};
++            llama_set_shortlist_k(ctx_tgt, shortlist_k);
+             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+             if (ret == 0 && has_output) {
+                 llama_synchronize(ctx_tgt);
+@@ -8678,6 +8770,7 @@ void server_routes::init_routes() {
+             batch.logits[li] = 1;
+         }
+ 
++        llama_set_shortlist_k(lctx, 0);
+         if (llama_decode(lctx, batch) != 0) {
+             llama_batch_free(batch);
+             res->error(format_error_response("llama_decode failed", ERROR_TYPE_SERVER));

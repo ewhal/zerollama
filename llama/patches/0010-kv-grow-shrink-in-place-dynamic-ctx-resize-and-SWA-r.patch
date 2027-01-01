@@ -1,0 +1,1462 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zerollama <dev@zerollama.local>
+Date: Fri, 1 Jan 2027 20:40:01 +1000
+Subject: [PATCH] kv-grow-shrink-in-place: dynamic ctx resize and SWA ring KV
+ type
+
+Topic-squashed from b13665 quilt commits: 0102, 0105, 0109, 0117, 0182
+---
+ common/arg.cpp                   |  33 ++++
+ common/common.cpp                |   3 +
+ common/common.h                  |   5 +
+ include/llama.h                  |  13 ++
+ src/llama-context.cpp            | 140 ++++++++++++-
+ src/llama-context.h              |   6 +
+ src/llama-kv-cache-dsa-iswa.cpp  |  15 +-
+ src/llama-kv-cache-dsa-iswa.h    |   5 +-
+ src/llama-kv-cache-iswa.cpp      |  24 ++-
+ src/llama-kv-cache-iswa.h        |  11 +-
+ src/llama-kv-cache.cpp           | 326 +++++++++++++++++++++++++++++++
+ src/llama-kv-cache.h             |   5 +
+ src/llama-kv-cells.h             |  26 +++
+ src/llama-memory-hybrid-iswa.cpp |  10 +-
+ src/llama-memory-hybrid-iswa.h   |   6 +-
+ src/llama-memory.h               |  18 ++
+ src/llama-model.cpp              |  18 +-
+ src/models/deepseek4.cpp         |   9 +-
+ src/models/dflash.cpp            |   9 +-
+ src/models/dots3note.cpp         |  10 +-
+ src/models/hy-v4-flash.cpp       |  11 +-
+ tools/server/server-context.cpp  | 174 +++++++++++++++++
+ tools/server/server-context.h    |   6 +
+ tools/server/server-task.h       |  39 ++++
+ tools/server/server.cpp          |   4 +
+ 25 files changed, 900 insertions(+), 26 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 15e3b5b..61737df 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2567,6 +2567,39 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         }
+     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
+     add_opt(common_arg(
++        {"--cache-type-k-swa"}, "TYPE",
++        string_format(
++            "KV cache data type for sliding-window K\n"
++            "allowed values: %s\n"
++            "(default: same as --cache-type-k)",
++            get_all_kv_cache_types().c_str()
++        ),
++        [](common_params & params, const std::string & value) {
++            if (!params.cache_type_swa_set) {
++                params.cache_type_k_swa = params.cache_type_k;
++                params.cache_type_v_swa = params.cache_type_v;
++                params.cache_type_swa_set = true;
++            }
++            params.cache_type_k_swa = kv_cache_type_from_str(value);
++        }
++    ).set_env("LLAMA_ARG_CACHE_TYPE_K_SWA"));
++    add_opt(common_arg(
++        {"--cache-type-v-swa"}, "TYPE",
++        string_format(
++            "KV cache data type for sliding-window V\n"
++            "allowed values: %s\n"
++            "(default: same as --cache-type-v)",
++            get_all_kv_cache_types().c_str()
++        ),
++        [](common_params & params, const std::string & value) {
++            if (!params.cache_type_swa_set) {
++                params.cache_type_k_swa = params.cache_type_k;
++                params.cache_type_v_swa = params.cache_type_v;
++                params.cache_type_swa_set = true;
++            }
++            params.cache_type_v_swa = kv_cache_type_from_str(value);
++        }
++    ).set_env("LLAMA_ARG_CACHE_TYPE_V_SWA"));
+     add_opt(common_arg(
+         {"--hellaswag"},
+         "compute HellaSwag score over random tasks from datafile supplied with -f",
+diff --git a/common/common.cpp b/common/common.cpp
+index cd95df7..4aa05a8 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -2307,6 +2307,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+ 
+     cparams.type_k = params.cache_type_k;
+     cparams.type_v = params.cache_type_v;
++    cparams.type_swa_set = params.cache_type_swa_set;
++    cparams.type_k_swa = params.cache_type_k_swa;
++    cparams.type_v_swa = params.cache_type_v_swa;
+ 
+     cparams.moe_cache_size      = params.moe_cache_size;
+     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+diff --git a/common/common.h b/common/common.h
+index db30731..b1a6218 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -630,6 +630,11 @@ struct common_params {
+     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+ 
+     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
++    // Sliding-window rings. Unset keeps them on cache_type_k / cache_type_v.
++    bool      cache_type_swa_set = false;
++    ggml_type cache_type_k_swa   = GGML_TYPE_F16;
++    ggml_type cache_type_v_swa   = GGML_TYPE_F16;
++
+     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
+     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
+ 
+diff --git a/include/llama.h b/include/llama.h
+index 7c6dc97..a4b102b 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -443,6 +443,12 @@ extern "C" {
+         // a source/target/parent context
+         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
+         struct llama_context * ctx_other;
++
++        // Sliding-window rings. type_swa_set false keeps those rings on type_k / type_v.
++        // The rings are a fixed window, so they can stay f16 while the growing caches are quantized.
++        bool           type_swa_set;
++        enum ggml_type type_k_swa;
++        enum ggml_type type_v_swa;
+     };
+ 
+     struct llama_model_tensor_override {
+@@ -865,6 +871,13 @@ extern "C" {
+     // Check if the memory supports shifting
+     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
+ 
++    // Grow per-sequence context (n_ctx_seq) in place. Does not reload weights.
++    // n_ctx <= current succeeds as a no-op. Returns false if unsupported or alloc fails.
++    LLAMA_API bool llama_n_ctx_grow(struct llama_context * ctx, uint32_t n_ctx);
++
++    // Shrink per-sequence context in place. Packs live KV to the front first.
++    // Fails if live tokens do not fit. n_ctx >= current succeeds as a no-op.
++    LLAMA_API bool llama_n_ctx_shrink(struct llama_context * ctx, uint32_t n_ctx);
+ 
+     //
+     // State / sessions
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 244af74..3c16dc5 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -596,12 +596,15 @@ llama_context::llama_context(
+     // init the memory module
+     if (!hparams.vocab_only) {
+         params_mem = {
+-            /*.type_k    =*/ params.type_k,
+-            /*.type_v    =*/ params.type_v,
+-            /*.swa_full  =*/ params.swa_full,
+-            /*.ctx_type  =*/ cparams.ctx_type,
+-            /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
+-            /*.no_alloc  =*/ model.no_alloc(),
++            /*.type_k        =*/ params.type_k,
++            /*.type_v        =*/ params.type_v,
++            /*.swa_full      =*/ params.swa_full,
++            /*.ctx_type      =*/ cparams.ctx_type,
++            /*.mem_other     =*/ llama_get_memory(cparams.ctx_other),
++            /*.no_alloc      =*/ model.no_alloc(),
++            /*.swa_type_set  =*/ params.type_swa_set,
++            /*.type_k_swa    =*/ params.type_k_swa,
++            /*.type_v_swa    =*/ params.type_v_swa,
+         };
+ 
+         memory.reset(model.create_memory(params_mem, cparams));
+@@ -1409,6 +1412,114 @@ bool llama_context::memory_update(bool optimize) {
+     return true;
+ }
+ 
++bool llama_context::n_ctx_grow(uint32_t n_ctx_req) {
++    if (!memory || n_ctx_req == 0) {
++        return false;
++    }
++
++    synchronize();
++
++    uint32_t n_ctx_seq_new = GGML_PAD(n_ctx_req, 256);
++
++    const uint32_t train = llama_model_n_ctx_train(&model);
++    if (train > 0 && n_ctx_seq_new > train) {
++        LLAMA_LOG_WARN("%s: capping grow %u → train %u\n", __func__, n_ctx_seq_new, train);
++        n_ctx_seq_new = train;
++    }
++
++    if (n_ctx_seq_new <= cparams.n_ctx_seq) {
++        return true;
++    }
++
++    if (!memory->grow(n_ctx_seq_new)) {
++        LLAMA_LOG_WARN("%s: memory grow to %u failed\n", __func__, n_ctx_seq_new);
++        return false;
++    }
++
++    cparams.n_ctx_seq = n_ctx_seq_new;
++    if (cparams.kv_unified) {
++        cparams.n_ctx = n_ctx_seq_new;
++    } else {
++        cparams.n_ctx = n_ctx_seq_new * cparams.n_seq_max;
++    }
++
++    llama_context_cuda_graph_invalidate(this);
++    sched_need_reserve = true;
++    for (auto & res : gf_res_prev) {
++        if (res) {
++            res->reset();
++        }
++    }
++    gf_res_prev_active = nullptr;
++
++    {
++        const auto mctx = memory->init_full();
++        if (mctx) {
++            const uint32_t n_seqs = cparams.n_seq_max;
++            const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
++            const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
++            auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get());
++            if (!gf) {
++                LLAMA_LOG_ERROR("%s: graph_reserve after KV grow failed (KV already grown)\n", __func__);
++            }
++        }
++    }
++
++    LLAMA_LOG_INFO("%s: n_ctx_seq=%u n_ctx=%u\n", __func__, cparams.n_ctx_seq, cparams.n_ctx);
++    return true;
++}
++
++bool llama_context::n_ctx_shrink(uint32_t n_ctx_req) {
++    if (!memory || n_ctx_req == 0) {
++        return false;
++    }
++
++    synchronize();
++
++    uint32_t n_ctx_seq_new = GGML_PAD(n_ctx_req, 256);
++    if (n_ctx_seq_new == 0) {
++        return false;
++    }
++
++    if (n_ctx_seq_new >= cparams.n_ctx_seq) {
++        return true;
++    }
++
++    if (!memory->shrink(n_ctx_seq_new)) {
++        LLAMA_LOG_WARN("%s: memory shrink to %u failed\n", __func__, n_ctx_seq_new);
++        return false;
++    }
++
++    cparams.n_ctx_seq = n_ctx_seq_new;
++    if (cparams.kv_unified) {
++        cparams.n_ctx = n_ctx_seq_new;
++    } else {
++        cparams.n_ctx = n_ctx_seq_new * cparams.n_seq_max;
++    }
++
++    llama_context_cuda_graph_invalidate(this);
++    sched_need_reserve = true;
++    for (auto & res : gf_res_prev) {
++        if (res) {
++            res->reset();
++        }
++    }
++    gf_res_prev_active = nullptr;
++
++    {
++        const auto mctx = memory->init_full();
++        if (mctx) {
++            const uint32_t n_seqs = cparams.n_seq_max;
++            const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
++            const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
++            auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get());
++            if (!gf) {
++                LLAMA_LOG_ERROR("%s: graph_reserve after KV shrink failed (KV already shrunk)\n", __func__);
++            }
++        }
++    }
++
++    LLAMA_LOG_INFO("%s: n_ctx_seq=%u n_ctx=%u\n", __func__, cparams.n_ctx_seq, cparams.n_ctx);
+     return true;
+ }
+ 
+@@ -4965,6 +5076,9 @@ llama_context_params llama_context_default_params() {
+         /*.sampler                     =*/ nullptr,
+         /*.n_sampler                   =*/ 0,
+         /*.ctx_other                   =*/ nullptr,
++        /*.type_swa_set                =*/ false,
++        /*.type_k_swa                  =*/ GGML_TYPE_F16,
++        /*.type_v_swa                  =*/ GGML_TYPE_F16,
+     };
+ 
+     return result;
+@@ -5128,6 +5242,20 @@ uint32_t llama_n_ctx_seq(const llama_context * ctx) {
+     return ctx->n_ctx_seq();
+ }
+ 
++bool llama_n_ctx_grow(llama_context * ctx, uint32_t n_ctx) {
++    if (!ctx) {
++        return false;
++    }
++    return ctx->n_ctx_grow(n_ctx);
++}
++
++bool llama_n_ctx_shrink(llama_context * ctx, uint32_t n_ctx) {
++    if (!ctx) {
++        return false;
++    }
++    return ctx->n_ctx_shrink(n_ctx);
++}
++
+ uint32_t llama_n_batch(const llama_context * ctx) {
+     return ctx->n_batch();
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 3a6bb23..a77966d 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -81,6 +81,11 @@ struct llama_context {
+     // return true if the memory was updated
+     bool memory_update(bool optimize);
+ 
++    // Grow per-sequence n_ctx without llama_free. Copies used KV cells into a
++    // larger buffer and re-reserves graphs. Shrink is a no-op success.
++    bool n_ctx_grow(uint32_t n_ctx);
++    bool n_ctx_shrink(uint32_t n_ctx);
++
+     enum llama_pooling_type pooling_type() const;
+ 
+     float * get_logits();
+@@ -299,6 +304,7 @@ public:
+ 
+     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+ 
++
+ private:
+     llm_graph_result * get_gf_res_prev();
+ 
+diff --git a/src/llama-kv-cache-dsa-iswa.cpp b/src/llama-kv-cache-dsa-iswa.cpp
+index dda6bcb..b4e9b79 100644
+--- a/src/llama-kv-cache-dsa-iswa.cpp
++++ b/src/llama-kv-cache-dsa-iswa.cpp
+@@ -27,7 +27,10 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
+     const layer_filter_cb & filter_lid,
+     const  layer_reuse_cb & reuse,
+                const char * mmap_dir,
+-    const layer_filter_cb & filter_mmap) : unified(unified) {
++    const layer_filter_cb & filter_mmap,
++                ggml_type   type_k_swa,
++                ggml_type   type_v_swa,
++                     bool   swa_types_differ) : unified(unified) {
+ 
+     const auto & hparams = model.hparams;
+ 
+@@ -69,10 +72,16 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
+             v_trans, offload, unified, size_dsa, n_seq_max,
+             0, LLAMA_SWA_TYPE_NONE, filter_dsa, filter_lid, reuse, mmap_dir, filter_mmap);
+ 
+-    LLAMA_LOG_INFO("%s: creating SWA KV cache, size = %u cells\n", __func__, size_swa);
++    const ggml_type swa_k = swa_types_differ ? type_k_swa : type_k;
++    const ggml_type swa_v = swa_types_differ ? type_v_swa : type_v;
++    if (swa_full && (swa_k != type_k || swa_v != type_v)) {
++        LLAMA_LOG_WARN("%s: SWA cache is full-size, so a separate sliding-window type does not shrink it\n", __func__);
++    }
++    LLAMA_LOG_INFO("%s: creating SWA KV cache, size = %u cells, K = %s, V = %s\n",
++            __func__, size_swa, ggml_type_name(swa_k), ggml_type_name(swa_v));
+ 
+     kv_swa = std::make_unique<llama_kv_cache>(
+-            model, no_alloc, hparams, type_k, type_v,
++            model, no_alloc, hparams, swa_k, swa_v,
+             v_trans, offload, unified, size_swa, n_seq_max,
+             hparams.n_swa, hparams.swa_type, nullptr, filter_swa, reuse, nullptr);
+ }
+diff --git a/src/llama-kv-cache-dsa-iswa.h b/src/llama-kv-cache-dsa-iswa.h
+index 8a55ecf..682e455 100644
+--- a/src/llama-kv-cache-dsa-iswa.h
++++ b/src/llama-kv-cache-dsa-iswa.h
+@@ -28,7 +28,10 @@ public:
+         const layer_filter_cb & filter_lid,
+         const  layer_reuse_cb & reuse,
+                  const char *   mmap_dir = nullptr,
+-        const layer_filter_cb & filter_mmap = nullptr);
++        const layer_filter_cb & filter_mmap = nullptr,
++                    ggml_type   type_k_swa = GGML_TYPE_F16,
++                    ggml_type   type_v_swa = GGML_TYPE_F16,
++                         bool   swa_types_differ = false);
+ 
+     ~llama_kv_cache_dsa_iswa() = default;
+ 
+diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
+index 8ce8e01..815a7ce 100644
+--- a/src/llama-kv-cache-iswa.cpp
++++ b/src/llama-kv-cache-iswa.cpp
+@@ -26,9 +26,12 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+            llama_memory_t   mem_other,
+     const layer_filter_cb & filter,
+     const  layer_reuse_cb & reuse,
+-    const  layer_share_cb & share) :
++    const  layer_share_cb & share,
++                ggml_type   type_k_swa,
++                ggml_type   type_v_swa,
++                     bool   swa_types_differ) :
+     llama_kv_cache_iswa(model, no_alloc, model.hparams, type_k, type_v, v_trans, offload, swa_full, unified,
+-            kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share) {
++            kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share, type_k_swa, type_v_swa, swa_types_differ) {
+ }
+ 
+ llama_kv_cache_iswa::llama_kv_cache_iswa(
+@@ -47,7 +50,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+            llama_memory_t   mem_other,
+     const layer_filter_cb & filter,
+     const  layer_reuse_cb & reuse,
+-    const  layer_share_cb & share) : unified(unified) {
++    const  layer_share_cb & share,
++                ggml_type   type_k_swa,
++                ggml_type   type_v_swa,
++                     bool   swa_types_differ) : unified(unified) {
+ 
+     // chain filters
+     const layer_filter_cb filter_base = [&](int32_t il) {
+@@ -97,10 +103,16 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+             v_trans, offload, unified, size_base, n_seq_max,
+             0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
+ 
+-    LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
++    const ggml_type swa_k = swa_types_differ ? type_k_swa : type_k;
++    const ggml_type swa_v = swa_types_differ ? type_v_swa : type_v;
++    if (swa_full && (swa_k != type_k || swa_v != type_v)) {
++        LLAMA_LOG_WARN("%s: SWA cache is full-size, so a separate sliding-window type does not shrink it\n", __func__);
++    }
++    LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells, K = %s, V = %s\n",
++            __func__, size_swa, ggml_type_name(swa_k), ggml_type_name(swa_v));
+ 
+     kv_swa = std::make_unique<llama_kv_cache>(
+-            model, no_alloc, hparams, type_k, type_v,
++            model, no_alloc, hparams, swa_k, swa_v,
+             v_trans, offload, unified, size_swa, n_seq_max,
+             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
+ }
+@@ -156,6 +168,8 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
+     return mb;
+ }
+ 
++}
++
+ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+     // first try simple split
+     do {
+diff --git a/src/llama-kv-cache-iswa.h b/src/llama-kv-cache-iswa.h
+index 65aba2a..9dc628e 100644
+--- a/src/llama-kv-cache-iswa.h
++++ b/src/llama-kv-cache-iswa.h
+@@ -28,7 +28,10 @@ public:
+                llama_memory_t   mem_other,
+         const layer_filter_cb & filter,
+         const  layer_reuse_cb & reuse,
+-        const  layer_share_cb & share);
++        const  layer_share_cb & share,
++                    ggml_type   type_k_swa = GGML_TYPE_F16,
++                    ggml_type   type_v_swa = GGML_TYPE_F16,
++                         bool   swa_types_differ = false);
+ 
+     llama_kv_cache_iswa(
+             const llama_model & model,
+@@ -46,7 +49,10 @@ public:
+                llama_memory_t   mem_other,
+         const layer_filter_cb & filter,
+         const  layer_reuse_cb & reuse,
+-        const  layer_share_cb & share);
++        const  layer_share_cb & share,
++                    ggml_type   type_k_swa = GGML_TYPE_F16,
++                    ggml_type   type_v_swa = GGML_TYPE_F16,
++                         bool   swa_types_differ = false);
+ 
+     ~llama_kv_cache_iswa() = default;
+ 
+@@ -78,6 +84,7 @@ public:
+ 
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+ 
++
+     // state write/load
+ 
+     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 409d5e9..ffaa8be 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -150,6 +150,90 @@ static void cow_copy_bytes(const ggml_tensor * src, ggml_tensor * dst, size_t of
+     ggml_backend_tensor_set(dst, tmp.data(), offset, size);
+ }
+ 
++static void copy_bytes_2off(
++        const ggml_tensor * src, ggml_tensor * dst,
++        size_t src_off, size_t dst_off, size_t size) {
++    if (size == 0) {
++        return;
++    }
++    if (src_off == dst_off) {
++        cow_copy_bytes(src, dst, src_off, size);
++        return;
++    }
++    if (src->buffer && dst->buffer &&
++            ggml_backend_buffer_is_host(src->buffer) &&
++            ggml_backend_buffer_is_host(dst->buffer) &&
++            src->data && dst->data) {
++        memcpy((char *) dst->data + dst_off, (const char *) src->data + src_off, size);
++        return;
++    }
++    std::vector<uint8_t> tmp(size);
++    ggml_backend_tensor_get(src, tmp.data(), src_off, size);
++    ggml_backend_tensor_set(dst, tmp.data(), dst_off, size);
++}
++
++// Copy n_copy cells from src[0..) into dst[0..). src_n/dst_n are dim1 sizes.
++static void copy_kv_prefix(
++        const ggml_tensor * src, ggml_tensor * dst,
++        uint32_t n_copy, uint32_t src_n, uint32_t dst_n, uint32_t n_stream, bool v_trans) {
++    if (!src || !dst || n_copy == 0) {
++        return;
++    }
++    GGML_ASSERT((uint32_t) src->ne[1] == src_n);
++    GGML_ASSERT((uint32_t) dst->ne[1] == dst_n);
++    GGML_ASSERT(n_copy <= src_n && n_copy <= dst_n);
++    GGML_ASSERT(src->ne[0] == dst->ne[0]);
++    if (!v_trans) {
++        const size_t row = src->nb[1];
++        for (uint32_t s = 0; s < n_stream; ++s) {
++            copy_bytes_2off(src, dst, (size_t) s * src->nb[2], (size_t) s * dst->nb[2], (size_t) n_copy * row);
++        }
++        return;
++    }
++    const uint32_t n_embd = (uint32_t) src->ne[0];
++    const size_t el = ggml_type_size(src->type);
++    for (uint32_t s = 0; s < n_stream; ++s) {
++        const size_t src_base = (size_t) s * src->nb[2];
++        const size_t dst_base = (size_t) s * dst->nb[2];
++        for (uint32_t j = 0; j < n_embd; ++j) {
++            copy_bytes_2off(
++                    src, dst,
++                    src_base + ((size_t) j * src_n) * el,
++                    dst_base + ((size_t) j * dst_n) * el,
++                    (size_t) n_copy * el);
++        }
++    }
++}
++
++static void copy_kv_cell(
++        const ggml_tensor * src, ggml_tensor * dst,
++        uint32_t src_idx, uint32_t dst_idx,
++        uint32_t src_n, uint32_t dst_n, uint32_t stream, bool v_trans) {
++    if (!src || !dst) {
++        return;
++    }
++    if (!v_trans) {
++        const size_t row = src->nb[1];
++        copy_bytes_2off(
++                src, dst,
++                (size_t) stream * src->nb[2] + (size_t) src_idx * row,
++                (size_t) stream * dst->nb[2] + (size_t) dst_idx * row,
++                row);
++        return;
++    }
++    const uint32_t n_embd = (uint32_t) src->ne[0];
++    const size_t el = ggml_type_size(src->type);
++    const size_t src_base = (size_t) stream * src->nb[2];
++    const size_t dst_base = (size_t) stream * dst->nb[2];
++    for (uint32_t j = 0; j < n_embd; ++j) {
++        copy_bytes_2off(
++                src, dst,
++                src_base + ((size_t) src_idx + (size_t) j * src_n) * el,
++                dst_base + ((size_t) dst_idx + (size_t) j * dst_n) * el,
++                el);
++    }
++}
++
+ size_t llama_kv_cache::copy_tensor_cell_ranges(
+         const ggml_tensor * src,
+               ggml_tensor * dst,
+@@ -1870,10 +1954,252 @@ uint32_t llama_kv_cache::get_n_seq_max() const {
+     return n_seq_max;
+ }
+ 
++bool llama_kv_cache::grow(uint32_t n_cells) {
++    return realloc_kv(n_cells, false);
++}
++
++bool llama_kv_cache::shrink(uint32_t n_cells) {
++    return realloc_kv(n_cells, true);
++}
++
++bool llama_kv_cache::realloc_kv(uint32_t n_cells, bool compact) {
+     if (saved_n_pad > 1 && n_cells % saved_n_pad != 0) {
+         n_cells = ((n_cells + saved_n_pad - 1) / saved_n_pad) * saved_n_pad;
++    }
++
++    const uint32_t old_n = get_size();
++    if (!compact && n_cells <= old_n) {
++        return true;
++    }
++    if (compact && n_cells >= old_n) {
++        return true;
++    }
++    if (compact && n_cells == 0) {
++        return false;
++    }
+     if (other || layers_aliased || ctxs_bufs.no_alloc) {
++        LLAMA_LOG_WARN("%s: refuse %s %u → %u (shared/aliased/no_alloc)\n",
++                __func__, compact ? "shrink" : "grow", old_n, n_cells);
++        return false;
++    }
++    if (v_cells_impl && v_cells_impl.use_count() > 1 && !ensure_unique_cells(compact ? "shrink" : "grow")) {
++        LLAMA_LOG_WARN("%s: refuse %s — shared cells and COW failed\n", __func__, compact ? "shrink" : "grow");
++        return false;
++    }
++    if (layers.empty()) {
++        return false;
++    }
++
++    std::vector<std::vector<uint32_t>> pack_idxs;
++    bool need_scatter = false;
++    if (compact) {
++        if (get_has_shift()) {
++            LLAMA_LOG_WARN("%s: refuse shrink — pending RoPE shift\n", __func__);
++            return false;
++        }
++        pack_idxs.resize(n_stream);
++        for (uint32_t s = 0; s < n_stream; ++s) {
++            const auto & cells = (*v_cells)[s];
++            if (cells.get_used() > n_cells) {
++                LLAMA_LOG_WARN("%s: refuse shrink %u → %u — stream %u holds %u live cells\n",
++                        __func__, old_n, n_cells, s, cells.get_used());
++                return false;
++            }
++            pack_idxs[s] = cells.used_idxs();
++            if (cells.used_max_p1() > n_cells) {
++                need_scatter = true;
++            }
++        }
++    }
++
++    const bool is_mla = hparams.is_mla();
++
++    struct ggml_backend_buft_comparator {
++        bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
++            return strcmp(ggml_backend_buft_name(lhs), ggml_backend_buft_name(rhs)) < 0;
++        }
++    };
++    std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
++
++    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
++        auto it = ctx_map.find(buft);
++        if (it == ctx_map.end()) {
++            ggml_init_params params = {
++                /*.mem_size   =*/ size_t(3u * (1 + n_stream) * layers.size() * ggml_tensor_overhead()),
++                /*.mem_buffer =*/ NULL,
++                /*.no_alloc   =*/ true,
++            };
++            ggml_context * ctx = ggml_init(params);
++            if (!ctx) {
++                return nullptr;
++            }
++            ctx_map.emplace(buft, ctx);
++            return ctx;
++        }
++        return it->second.get();
++    };
++
++    struct pending_grow {
++        size_t        li = 0;
++        ggml_tensor * src_k = nullptr;
++        ggml_tensor * src_v = nullptr;
++        ggml_tensor * src_k_idx = nullptr;
++        ggml_tensor * dst_k = nullptr;
++        ggml_tensor * dst_v = nullptr;
++        ggml_tensor * dst_k_idx = nullptr;
++        std::vector<ggml_tensor *> k_stream;
++        std::vector<ggml_tensor *> v_stream;
++        std::vector<ggml_tensor *> k_idx_stream;
++    };
++    std::vector<pending_grow> pending;
++    pending.reserve(layers.size());
++
++    for (size_t li = 0; li < layers.size(); ++li) {
++        kv_layer & layer = layers[li];
++        if (!layer.k) {
++            continue;
++        }
++        if (!layer_tensor_owned(layer.k)) {
++            LLAMA_LOG_WARN("%s: refuse %s — layer %u tensor not owned\n",
++                    __func__, compact ? "shrink" : "grow", layer.il);
++            return false;
++        }
++        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(layer.k->buffer);
++        ggml_context * ctx = ctx_for_buft(buft);
++        if (!ctx) {
++            return false;
++        }
++        const uint32_t il = layer.il;
++        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
++        const uint32_t n_embd_v_gqa = !v_trans ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max();
++        const bool has_v = !is_mla && layer.v != nullptr;
++
++        ggml_tensor * k = ggml_new_tensor_3d(ctx, layer.k->type, n_embd_k_gqa, n_cells, n_stream);
++        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, layer.v->type, n_embd_v_gqa, n_cells, n_stream) : nullptr;
++        ggml_format_name(k, "cache_k_l%d", il);
++        if (v) {
++            ggml_format_name(v, "cache_v_l%d", il);
++        }
++
++        pending_grow pg;
++        pg.li = li;
++        pg.src_k = layer.k;
++        pg.src_v = layer.v;
++        pg.src_k_idx = layer.k_idx;
++        pg.dst_k = k;
++        pg.dst_v = v;
++        for (uint32_t s = 0; s < n_stream; ++s) {
++            pg.k_stream.push_back(ggml_view_2d(ctx, k, n_embd_k_gqa, n_cells, k->nb[1], s * k->nb[2]));
++            pg.v_stream.push_back(v ? ggml_view_2d(ctx, v, n_embd_v_gqa, n_cells, v->nb[1], s * v->nb[2]) : nullptr);
++        }
++        if (layer.k_idx) {
++            const uint32_t n_embd_k_idx = (uint32_t) layer.k_idx->ne[0];
++            pg.dst_k_idx = ggml_new_tensor_3d(ctx, layer.k_idx->type, n_embd_k_idx, n_cells, n_stream);
++            ggml_format_name(pg.dst_k_idx, "cache_k_idx_l%d", il);
++            for (uint32_t s = 0; s < n_stream; ++s) {
++                pg.k_idx_stream.push_back(ggml_view_2d(
++                        ctx, pg.dst_k_idx, n_embd_k_idx, n_cells, pg.dst_k_idx->nb[1], s * pg.dst_k_idx->nb[2]));
++            }
++        }
++        pending.push_back(std::move(pg));
++    }
++
++    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> new_bufs;
++    for (auto & [buft, ctx] : ctx_map) {
++        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
++        if (!buf) {
++            LLAMA_LOG_ERROR("%s: failed to allocate %s KV buffer\n", __func__, compact ? "shrunk" : "grown");
++            return false;
++        }
++        ggml_backend_buffer_clear(buf, 0);
++        LLAMA_LOG_INFO("%s: %10s %s KV buffer size = %8.2f MiB\n", __func__,
++                ggml_backend_buffer_name(buf), compact ? "shrunk" : "grown",
++                ggml_backend_buffer_get_size(buf) / 1024.0 / 1024.0);
++        new_bufs.emplace_back(std::move(ctx), buf);
++    }
++
++    for (const pending_grow & pg : pending) {
++        if (compact && need_scatter) {
++            for (uint32_t s = 0; s < n_stream; ++s) {
++                const auto & idxs = pack_idxs[s];
++                for (uint32_t d = 0; d < idxs.size(); ++d) {
++                    copy_kv_cell(pg.src_k, pg.dst_k, idxs[d], d, old_n, n_cells, s, false);
++                    if (pg.src_v && pg.dst_v) {
++                        copy_kv_cell(pg.src_v, pg.dst_v, idxs[d], d, old_n, n_cells, s, v_trans);
++                    }
++                    if (pg.src_k_idx && pg.dst_k_idx) {
++                        copy_kv_cell(pg.src_k_idx, pg.dst_k_idx, idxs[d], d, old_n, n_cells, s, false);
++                    }
++                }
++            }
++        } else {
++            const uint32_t n_copy = compact ? n_cells : old_n;
++            copy_kv_prefix(pg.src_k, pg.dst_k, n_copy, old_n, n_cells, n_stream, false);
++            if (pg.src_v && pg.dst_v) {
++                copy_kv_prefix(pg.src_v, pg.dst_v, n_copy, old_n, n_cells, n_stream, v_trans);
++            }
++            if (pg.src_k_idx && pg.dst_k_idx) {
++                copy_kv_prefix(pg.src_k_idx, pg.dst_k_idx, n_copy, old_n, n_cells, n_stream, false);
++            }
++        }
++    }
++
++    for (pending_grow & pg : pending) {
++        kv_layer & layer = layers[pg.li];
++        layer.k = pg.dst_k;
++        layer.v = pg.dst_v;
++        layer.k_idx = pg.dst_k_idx;
++        layer.k_stream = std::move(pg.k_stream);
++        layer.v_stream = std::move(pg.v_stream);
++        layer.k_idx_stream = std::move(pg.k_idx_stream);
++    }
++
+     ctxs_bufs.bufs = std::move(new_bufs);
++
++    if (compact) {
++        for (uint32_t s = 0; s < n_stream; ++s) {
++            if (need_scatter) {
++                llama_kv_cells packed;
++                packed.resize(n_cells);
++                const auto & idxs = pack_idxs[s];
++                if (!idxs.empty()) {
++                    packed.set(0, (*v_cells)[s].cp(idxs));
++                }
++                (*v_cells)[s] = std::move(packed);
++            } else {
++                (*v_cells)[s].truncate(n_cells);
++            }
++            v_heads[s] = (*v_cells)[s].get_used();
++        }
++    } else {
++        for (uint32_t s = 0; s < n_stream; ++s) {
++            (*v_cells)[s].grow(n_cells);
++        }
++    }
++
++    kv_size_cur = n_cells;
++    was_resized = true;
++    LLAMA_LOG_INFO("%s: KV cells %u → %u (%s, prefix preserved)\n",
++            __func__, old_n, n_cells, compact ? "shrink" : "grow");
++    return true;
++}
++
++bool llama_kv_cache::try_resize() {
++    if (kv_size_max_val <= get_size()) {
++        return false;
++    }
++    return grow(kv_size_max_val);
++}
++
++void llama_kv_cache::copy_from(const llama_kv_cache & other) {
++    GGML_UNUSED(other);
++    LLAMA_LOG_WARN("%s: not implemented\n", __func__);
++}
++
++bool llama_kv_cache::check_and_clear_resized() {
++    const bool r = was_resized;
++    was_resized = false;
++    return r;
+ }
+ 
+ uint32_t llama_kv_cache::get_n_stream() const {
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index f647783..5949a90 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -142,6 +142,9 @@ public:
+ 
+     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
+ 
++    bool grow(uint32_t n_cells) override;
++    bool shrink(uint32_t n_cells) override;
++
+     bool get_can_shift() const override;
+ 
+     void clear(bool data) override;
+@@ -420,6 +423,8 @@ private:
+     uint32_t kv_size_max_val = 0;
+     bool     was_resized     = false;
+ 
++    bool realloc_kv(uint32_t n_cells, bool compact);
++
+     // saved construction parameters (for resize)
+     ggml_type        saved_type_k    = GGML_TYPE_F16;
+     ggml_type        saved_type_v    = GGML_TYPE_F16;
+diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
+index 488c6cb..16df7d1 100644
+--- a/src/llama-kv-cells.h
++++ b/src/llama-kv-cells.h
+@@ -120,6 +120,31 @@ public:
+         reset();
+     }
+ 
++    // Extend without wiping used-cell metadata. New tail cells are empty.
++    void grow(uint32_t n) {
++        const uint32_t old = size();
++        if (n <= old) {
++            return;
++        }
++        pos.resize(n, -1);
++        ext.resize(n);
++        shift.resize(n, 0);
++        seq.resize(n);
++    }
++
++    // Drop empty tail. All used cells must already sit in [0, n).
++    void truncate(uint32_t n) {
++        assert(used.empty() || used_max_p1() <= n);
++        pos.resize(n);
++        ext.resize(n);
++        shift.resize(n);
++        seq.resize(n);
++    }
++
++    std::vector<uint32_t> used_idxs() const {
++        return { used.begin(), used.end() };
++    }
++
+     bool is_empty(uint32_t i) const {
+         assert(i < pos.size());
+         assert((pos[i] < 0 && pos[i] == -1) || pos[i] >= 0);
+@@ -659,6 +684,7 @@ private:
+     // stores extra info per cell
+     std::vector<llama_kv_cell_ext> ext;
+ 
++
+     // this array accumulates any applied shifts to the pos array since the last reset_shift() call
+     // this is used to queue multiple updates to the pos array, which in the end can be applied in one go:
+     //
+diff --git a/src/llama-memory-hybrid-iswa.cpp b/src/llama-memory-hybrid-iswa.cpp
+index 569a09e..e068871 100644
+--- a/src/llama-memory-hybrid-iswa.cpp
++++ b/src/llama-memory-hybrid-iswa.cpp
+@@ -29,7 +29,10 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
+                      bool   unified,
+                             /* layer filters */
+     const layer_filter_cb & filter_attn,
+-    const layer_filter_cb & filter_recr) :
++    const layer_filter_cb & filter_recr,
++                ggml_type   type_k_swa,
++                ggml_type   type_v_swa,
++                     bool   swa_types_differ) :
+     hparams(model.hparams),
+     mem_attn(new llama_kv_cache_iswa(
+         model,
+@@ -48,7 +51,10 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
+             [&](int32_t il) { return !hparams.is_recr(il); }
+             : filter_attn,
+         nullptr,
+-        nullptr
++        nullptr,
++        type_k_swa,
++        type_v_swa,
++        swa_types_differ
+     )),
+     mem_recr(new llama_memory_recurrent(
+         model,
+diff --git a/src/llama-memory-hybrid-iswa.h b/src/llama-memory-hybrid-iswa.h
+index 52c885a..80efef1 100644
+--- a/src/llama-memory-hybrid-iswa.h
++++ b/src/llama-memory-hybrid-iswa.h
+@@ -39,7 +39,10 @@ public:
+                      bool   unified,
+                             /* layer filters */
+     const layer_filter_cb & filter_attn = nullptr,
+-    const layer_filter_cb & filter_recr = nullptr);
++    const layer_filter_cb & filter_recr = nullptr,
++                ggml_type   type_k_swa = GGML_TYPE_F16,
++                ggml_type   type_v_swa = GGML_TYPE_F16,
++                     bool   swa_types_differ = false);
+ 
+     ~llama_memory_hybrid_iswa() = default;
+ 
+@@ -71,6 +74,7 @@ public:
+ 
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+ 
++
+     // state write/load
+ 
+     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
+diff --git a/src/llama-memory.h b/src/llama-memory.h
+index 5c886e9..6ccc05e 100644
+--- a/src/llama-memory.h
++++ b/src/llama-memory.h
+@@ -29,6 +29,11 @@ struct llama_memory_params {
+ 
+     // only simulate the memory allocations
+     bool no_alloc;
++
++    // Sliding-window rings. false keeps them on type_k / type_v.
++    bool swa_type_set;
++    ggml_type type_k_swa;
++    ggml_type type_v_swa;
+ };
+ 
+ // the tensor contexts and backend buffers of a memory instance
+@@ -129,6 +134,19 @@ struct llama_memory_i {
+     // status == LLAMA_MEMORY_STATUS_NO_UPDATE if there is nothing to update
+     virtual llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) = 0;
+ 
++    // Grow KV cell count in place (no llama_free / llama_init_from_model).
++    // n_cells is per-sequence size (n_ctx_seq). Default: unsupported.
++    virtual bool grow(uint32_t n_cells) {
++        (void) n_cells;
++        return false;
++    }
++
++    // Shrink KV in place. Fails if live cells do not fit. Default: unsupported.
++    virtual bool shrink(uint32_t n_cells) {
++        (void) n_cells;
++        return false;
++    }
++
+     // getters
+     virtual bool get_can_shift() const = 0;
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 887140d..9e1f055 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3121,6 +3121,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+     }
+ 
+     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
++        const ggml_type type_k_swa = params.swa_type_set ? params.type_k_swa : params.type_k;
++        const ggml_type type_v_swa = params.swa_type_set ? params.type_v_swa : params.type_v;
++        const bool swa_types_differ = type_k_swa != params.type_k || type_v_swa != params.type_v;
++
+         // Use hybrid-iswa for hybrid models with SWA
+         return new llama_memory_hybrid_iswa(
+             /* model             */ *this,
+@@ -3139,7 +3143,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+             /* offload           */ cparams.offload_kqv,
+             /* unified           */ cparams.kv_unified,
+             /* filter_attn       */ std::move(layers.attn),
+-            /* filter_recr       */ std::move(layers.recr));
++            /* filter_recr       */ std::move(layers.recr),
++            /* type_k_swa        */ type_k_swa,
++            /* type_v_swa        */ type_v_swa,
++            /* swa_types_differ  */ swa_types_differ);
+     }
+ 
+     if (layers.use_idx) {
+@@ -3216,6 +3223,10 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
+     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+         GGML_ASSERT(hparams.is_swa_any());
+ 
++        const ggml_type type_k_swa = params.swa_type_set ? params.type_k_swa : params.type_k;
++        const ggml_type type_v_swa = params.swa_type_set ? params.type_v_swa : params.type_v;
++        const bool swa_types_differ = type_k_swa != params.type_k || type_v_swa != params.type_v;
++
+         return new llama_kv_cache_iswa(
+                 *this,
+                 params.no_alloc,
+@@ -3231,7 +3242,10 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
+                 layers.share ? llama_get_memory(cparams.ctx_other) : nullptr,
+                 filter,
+                 layers.reuse,
+-                layers.share);
++                layers.share,
++                type_k_swa,
++                type_v_swa,
++                swa_types_differ);
+     }
+ 
+     GGML_ASSERT(!hparams.is_swa_any());
+diff --git a/src/models/deepseek4.cpp b/src/models/deepseek4.cpp
+index 599a02a..086e77e 100644
+--- a/src/models/deepseek4.cpp
++++ b/src/models/deepseek4.cpp
+@@ -183,6 +183,10 @@ llama_memory_i * llama_model_deepseek4::create_memory(const llama_memory_params
+             return il >= (int32_t) hparams.n_layer();
+         };
+ 
++        const ggml_type type_k_swa = params.swa_type_set ? params.type_k_swa : params.type_k;
++        const ggml_type type_v_swa = params.swa_type_set ? params.type_v_swa : params.type_v;
++        const bool swa_types_differ = type_k_swa != params.type_k || type_v_swa != params.type_v;
++
+         return new llama_kv_cache_iswa(
+                 *this,
+                 params.no_alloc,
+@@ -198,7 +202,10 @@ llama_memory_i * llama_model_deepseek4::create_memory(const llama_memory_params
+                 nullptr,
+                 filter_mtp,
+                 nullptr,
+-                nullptr);
++                nullptr,
++                type_k_swa,
++                type_v_swa,
++                swa_types_differ);
+     }
+ 
+     return new llama_kv_cache_dsv4(
+diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
+index a264f12..8d7c89b 100644
+--- a/src/models/dflash.cpp
++++ b/src/models/dflash.cpp
+@@ -155,6 +155,10 @@ llama_memory_i * llama_model_dflash::create_memory(const llama_memory_params & p
+     if (hparams.dsv4_hc_mult > 0 || hparams.n_lora_kv > 0) {
+         GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
+ 
++        const ggml_type type_k_swa = params.swa_type_set ? params.type_k_swa : params.type_k;
++        const ggml_type type_v_swa = params.swa_type_set ? params.type_v_swa : params.type_v;
++        const bool swa_types_differ = type_k_swa != params.type_k || type_v_swa != params.type_v;
++
+         return new llama_kv_cache_iswa(
+                 *this,
+                 params.no_alloc,
+@@ -170,7 +174,10 @@ llama_memory_i * llama_model_dflash::create_memory(const llama_memory_params & p
+                 nullptr,
+                 nullptr,
+                 nullptr,
+-                nullptr);
++                nullptr,
++                type_k_swa,
++                type_v_swa,
++                swa_types_differ);
+     }
+ 
+     return llama_model_base::create_memory(params, cparams);
+diff --git a/src/models/dots3note.cpp b/src/models/dots3note.cpp
+index b7de816..b1036eb 100644
+--- a/src/models/dots3note.cpp
++++ b/src/models/dots3note.cpp
+@@ -180,6 +180,10 @@ llama_memory_i * llama_model_dots3note::create_memory(const llama_memory_params
+     }
+     llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return il < hparams.n_layer() && hparams.is_indexer_full(il); };
+ 
++    const ggml_type type_k_swa = params.swa_type_set ? params.type_k_swa : params.type_k;
++    const ggml_type type_v_swa = params.swa_type_set ? params.type_v_swa : params.type_v;
++    const bool swa_types_differ = type_k_swa != params.type_k || type_v_swa != params.type_v;
++
+     return new llama_kv_cache_dsa_iswa(
+             *this,
+             params.no_alloc,
+@@ -195,7 +199,11 @@ llama_memory_i * llama_model_dots3note::create_memory(const llama_memory_params
+             filter_mla,
+             filter_lid,
+             nullptr,
+-            cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str());
++            cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str(),
++            nullptr,
++            type_k_swa,
++            type_v_swa,
++            swa_types_differ);
+ }
+ 
+ llama_rope_params llama_model_dots3note::get_rope_params(const llama_cparams & cparams, int il) const {
+diff --git a/src/models/hy-v4-flash.cpp b/src/models/hy-v4-flash.cpp
+index 686b746..af9df18 100644
+--- a/src/models/hy-v4-flash.cpp
++++ b/src/models/hy-v4-flash.cpp
+@@ -481,6 +481,10 @@ llama_memory_i * llama_model_hy_v4_flash::create_memory(const llama_memory_param
+     }
+     llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return il < hparams.n_layer() && hparams.is_indexer_full(il); };
+ 
++    const ggml_type type_k_swa = params.swa_type_set ? params.type_k_swa : params.type_k;
++    const ggml_type type_v_swa = params.swa_type_set ? params.type_v_swa : params.type_v;
++    const bool swa_types_differ = type_k_swa != params.type_k || type_v_swa != params.type_v;
++
+     return new llama_kv_cache_dsa_iswa(
+             *this,
+             params.no_alloc,
+@@ -495,7 +499,12 @@ llama_memory_i * llama_model_hy_v4_flash::create_memory(const llama_memory_param
+             cparams.n_ubatch,
+             filter_mla,
+             filter_lid,
+-            nullptr);
++            nullptr,
++            nullptr,
++            nullptr,
++            type_k_swa,
++            type_v_swa,
++            swa_types_differ);
+ }
+ 
+ std::unique_ptr<llm_graph_context> llama_model_hy_v4_flash::build_arch_graph(const llm_graph_params & params) const {
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index cb3fe89..45f712f 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1886,6 +1886,11 @@ private:
+                 prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
+                 prompt_cache->disk->lora       = params_base.lora_adapters;
+             }
++                    if (params_base.cache_type_swa_set) {
++                        id = llama_warm_mix(id, 1);
++                        id = llama_warm_mix(id, (uint64_t) params_base.cache_type_k_swa);
++                        id = llama_warm_mix(id, (uint64_t) params_base.cache_type_v_swa);
++                    }
+         } else {
+             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
+ 
+@@ -3844,6 +3849,86 @@ private:
+                     res->backends_cleared = cleared;
+                     queue_results.send(std::move(res));
+                 } break;
++            case SERVER_TASK_TYPE_KV_GROW:
++                {
++                    const uint32_t want = task.slot_action.n_ctx_grow;
++                    const uint32_t from_seq = ctx_tgt ? llama_n_ctx_seq(ctx_tgt) : 0;
++                    bool busy = false;
++                    for (const server_slot & slot : slots) {
++                        if (slot.is_processing()) {
++                            busy = true;
++                            break;
++                        }
++                    }
++                    if (busy) {
++                        send_error(task, "kv grow requires idle slots", ERROR_TYPE_UNAVAILABLE);
++                        break;
++                    }
++                    if (spec) {
++                        send_error(task, "kv grow not supported with speculative decode", ERROR_TYPE_NOT_SUPPORTED);
++                        break;
++                    }
++                    if (ctx_tgt == nullptr || want == 0) {
++                        send_error(task, "kv grow: no context", ERROR_TYPE_SERVER);
++                        break;
++                    }
++                    const bool ok = llama_n_ctx_grow(ctx_tgt, want);
++                    if (!ok) {
++                        send_error(task, "kv grow failed (unsupported memory type or alloc)", ERROR_TYPE_SERVER);
++                        break;
++                    }
++                    const uint32_t now_seq = llama_n_ctx_seq(ctx_tgt);
++                    n_ctx = llama_n_ctx(ctx_tgt);
++                    for (server_slot & slot : slots) {
++                        slot.n_ctx = (int32_t) now_seq;
++                    }
++                    auto res = std::make_unique<server_task_result_kv_grow>();
++                    res->id         = task.id;
++                    res->grown      = now_seq > from_seq;
++                    res->n_ctx      = n_ctx;
++                    res->n_ctx_seq  = now_seq;
++                    res->n_ctx_from = from_seq;
++                    queue_results.send(std::move(res));
++                } break;
++            case SERVER_TASK_TYPE_KV_SHRINK:
++                {
++                    const uint32_t want = task.slot_action.n_ctx_grow;
++                    const uint32_t from_seq = ctx_tgt ? llama_n_ctx_seq(ctx_tgt) : 0;
++                    bool busy = false;
++                    for (const server_slot & slot : slots) {
++                        if (slot.is_processing()) {
++                            busy = true;
++                            break;
++                        }
++                    }
++                    if (busy) {
++                        send_error(task, "kv shrink requires idle slots", ERROR_TYPE_UNAVAILABLE);
++                        break;
++                    }
++                    if (spec) {
++                        send_error(task, "kv shrink not supported with speculative decode", ERROR_TYPE_NOT_SUPPORTED);
++                        break;
++                    }
++                    if (ctx_tgt == nullptr || want == 0) {
++                        send_error(task, "kv shrink: no context", ERROR_TYPE_SERVER);
++                        break;
++                    }
++                    const bool ok = llama_n_ctx_shrink(ctx_tgt, want);
++                    if (!ok) {
++                        send_error(task, "kv shrink failed (live tokens do not fit, unsupported, or alloc)", ERROR_TYPE_SERVER);
++                        break;
++                    }
++                    const uint32_t now_seq = llama_n_ctx_seq(ctx_tgt);
++                    n_ctx = llama_n_ctx(ctx_tgt);
++                    for (server_slot & slot : slots) {
++                        slot.n_ctx = (int32_t) now_seq;
++                    }
++                    auto res = std::make_unique<server_task_result_kv_shrink>();
++                    res->id         = task.id;
++                    res->shrunk     = now_seq < from_seq;
++                    res->n_ctx      = n_ctx;
++                    res->n_ctx_seq  = now_seq;
++                    res->n_ctx_from = from_seq;
+                     queue_results.send(std::move(res));
+                 } break;
+             case SERVER_TASK_TYPE_GET_LORA:
+@@ -6530,6 +6615,14 @@ void server_routes::init_routes() {
+         return handle_kv_seq_copy(req);
+     };
+ 
++    this->post_kv_grow = [this](const server_http_req & req) {
++        return handle_kv_grow(req);
++    };
++
++    this->post_kv_shrink = [this](const server_http_req & req) {
++        return handle_kv_shrink(req);
++    };
++
+     this->post_cuda_graph_invalidate = [this](const server_http_req & req) {
+         return handle_cuda_graph_invalidate(req);
+     };
+@@ -7445,6 +7538,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_kv_seq_copy(const se
+         res->error(format_error_response("src_slot, dst_slot, pos_end required", ERROR_TYPE_INVALID_REQUEST));
+         return res;
+     }
++    const int id_src = body.at("src_slot").get<int>();
++    const int id_dst = body.at("dst_slot").get<int>();
++    const llama_pos pos_end = body.at("pos_end").get<llama_pos>();
+     // Default true: media-aware Radix seed (clone mtmd chunks). Set false for text-only clamp.
+     const bool allow_media = body.value("allow_media", true);
+     auto & rd = res->rd;
+@@ -7471,6 +7567,84 @@ std::unique_ptr<server_res_generator> server_routes::handle_kv_seq_copy(const se
+     return res;
+ }
+ 
++std::unique_ptr<server_res_generator> server_routes::handle_kv_grow(const server_http_req & req) {
++    auto res = create_response();
++    json body;
++    try {
++        body = json::parse(req.body);
++    } catch (const std::exception &) {
++        res->error(format_error_response("Invalid JSON body", ERROR_TYPE_INVALID_REQUEST));
++        return res;
++    }
++    if (!body.contains("n_ctx")) {
++        res->error(format_error_response("n_ctx required", ERROR_TYPE_INVALID_REQUEST));
++        return res;
++    }
++    const uint32_t n_ctx = body.at("n_ctx").get<uint32_t>();
++    if (n_ctx == 0) {
++        res->error(format_error_response("n_ctx must be > 0", ERROR_TYPE_INVALID_REQUEST));
++        return res;
++    }
++    auto & rd = res->rd;
++    {
++        server_task task(SERVER_TASK_TYPE_KV_GROW);
++        task.id = rd.get_new_id();
++        task.slot_action.n_ctx_grow = n_ctx;
++        rd.post_task(std::move(task));
++    }
++    auto result = rd.next(req.should_stop);
++    if (!result) {
++        GGML_ASSERT(req.should_stop());
++        return res;
++    }
++    if (result->is_error()) {
++        res->error(result->to_json());
++        return res;
++    }
++    GGML_ASSERT(dynamic_cast<server_task_result_kv_grow*>(result.get()) != nullptr);
++    res->ok(result->to_json());
++    return res;
++}
++
++std::unique_ptr<server_res_generator> server_routes::handle_kv_shrink(const server_http_req & req) {
++    auto res = create_response();
++    json body;
++    try {
++        body = json::parse(req.body);
++    } catch (const std::exception &) {
++        res->error(format_error_response("Invalid JSON body", ERROR_TYPE_INVALID_REQUEST));
++        return res;
++    }
++    if (!body.contains("n_ctx")) {
++        res->error(format_error_response("n_ctx required", ERROR_TYPE_INVALID_REQUEST));
++        return res;
++    }
++    const uint32_t n_ctx = body.at("n_ctx").get<uint32_t>();
++    if (n_ctx == 0) {
++        res->error(format_error_response("n_ctx must be > 0", ERROR_TYPE_INVALID_REQUEST));
++        return res;
++    }
++    auto & rd = res->rd;
++    {
++        server_task task(SERVER_TASK_TYPE_KV_SHRINK);
++        task.id = rd.get_new_id();
++        task.slot_action.n_ctx_grow = n_ctx;
++        rd.post_task(std::move(task));
++    }
++    auto result = rd.next(req.should_stop);
++    if (!result) {
++        GGML_ASSERT(req.should_stop());
++        return res;
++    }
++    if (result->is_error()) {
++        res->error(result->to_json());
++        return res;
++    }
++    GGML_ASSERT(dynamic_cast<server_task_result_kv_shrink*>(result.get()) != nullptr);
++    res->ok(result->to_json());
++    return res;
++}
++
+ std::unique_ptr<server_res_generator> server_routes::handle_cuda_graph_invalidate(const server_http_req & req) {
+     auto res = create_response();
+     // Body is optional; reason is for logs only (Python sends {"reason": "..."}).
+diff --git a/tools/server/server-context.h b/tools/server/server-context.h
+index 347f06e..eae4478 100644
+--- a/tools/server/server-context.h
++++ b/tools/server/server-context.h
+@@ -119,6 +119,8 @@ struct server_routes {
+     server_http_context::handler_t get_slots;
+     server_http_context::handler_t post_slots;
+     server_http_context::handler_t post_kv_seq_copy;
++    server_http_context::handler_t post_kv_grow;
++    server_http_context::handler_t post_kv_shrink;
+     server_http_context::handler_t post_cuda_graph_invalidate;
+     server_http_context::handler_t get_props;
+     server_http_context::handler_t post_props;
+@@ -161,6 +163,10 @@ private:
+     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
+     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
+     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);
++    std::unique_ptr<server_res_generator> handle_kv_seq_copy(const server_http_req & req);
++    std::unique_ptr<server_res_generator> handle_kv_grow(const server_http_req & req);
++    std::unique_ptr<server_res_generator> handle_kv_shrink(const server_http_req & req);
++    std::unique_ptr<server_res_generator> handle_cuda_graph_invalidate(const server_http_req & req);
+     std::unique_ptr<server_res_generator> handle_embeddings_impl(const server_http_req & req, task_response_type res_type);
+     std::unique_ptr<server_res_generator> handle_rerank_impl(const server_http_req & req);
+     std::unique_ptr<server_res_generator> handle_tts_impl(const server_http_req & req, json body);
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index fb6cc68..16a3195 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -29,6 +29,10 @@ enum server_task_type {
+     SERVER_TASK_TYPE_SLOT_SAVE,
+     SERVER_TASK_TYPE_SLOT_RESTORE,
+     SERVER_TASK_TYPE_SLOT_ERASE,
++    SERVER_TASK_TYPE_SLOT_SEQ_COPY,
++    SERVER_TASK_TYPE_CUDA_GRAPH_INVALIDATE,
++    SERVER_TASK_TYPE_KV_GROW,
++    SERVER_TASK_TYPE_KV_SHRINK,
+     SERVER_TASK_TYPE_GET_LORA,
+     SERVER_TASK_TYPE_SET_LORA,
+     SERVER_TASK_TYPE_TTS,
+@@ -209,6 +213,7 @@ struct server_task {
+         bool allow_media = true;
+         std::string filename;
+         std::string filepath;
++        uint32_t n_ctx_grow = 0;
+     };
+     slot_action slot_action;
+ 
+@@ -709,6 +714,40 @@ struct server_task_result_cuda_graph_invalidate : server_task_result {
+     }
+ };
+ 
++struct server_task_result_kv_grow : server_task_result {
++    bool     grown     = false;
++    uint32_t n_ctx     = 0;
++    uint32_t n_ctx_seq = 0;
++    uint32_t n_ctx_from = 0;
++
++    virtual json to_json() override {
++        return json {
++            { "ok",        true },
++            { "grown",     grown },
++            { "n_ctx",     n_ctx },
++            { "n_ctx_seq", n_ctx_seq },
++            { "n_ctx_from", n_ctx_from },
++        };
++    }
++};
++
++struct server_task_result_kv_shrink : server_task_result {
++    bool     shrunk    = false;
++    uint32_t n_ctx     = 0;
++    uint32_t n_ctx_seq = 0;
++    uint32_t n_ctx_from = 0;
++
++    virtual json to_json() override {
++        return json {
++            { "ok",        true },
++            { "shrunk",    shrunk },
++            { "n_ctx",     n_ctx },
++            { "n_ctx_seq", n_ctx_seq },
++            { "n_ctx_from", n_ctx_from },
++        };
++    }
++};
++
+ struct server_task_result_get_lora : server_task_result {
+     struct lora {
+         common_adapter_lora_info info;
+diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+index 0a0c5ce..4557407 100644
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -244,6 +244,10 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
+     // Save & load slots
+     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
+     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
++    ctx_http.post("/kv/seq-copy",              ex_wrapper(routes.post_kv_seq_copy));
++    ctx_http.post("/kv/grow",                  ex_wrapper(routes.post_kv_grow));
++    ctx_http.post("/kv/shrink",                ex_wrapper(routes.post_kv_shrink));
++    ctx_http.post("/cuda-graph/invalidate",    ex_wrapper(routes.post_cuda_graph_invalidate));
+ 
+     // Google Cloud Platform (Vertex AI) compat
+     ctx_http.register_gcp_compat();
