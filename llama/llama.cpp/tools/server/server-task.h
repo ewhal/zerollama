@@ -104,6 +104,12 @@ struct task_params {
 
     std::map<int, float> lora; // mapping adapter ID -> scale
 
+    // Dense residual steer: layer → n_embd vector. Empty = no push.
+    std::map<int, std::vector<float>> neuron_residuals;
+    // MoE: layer → expert → n_embd. Expert -1 is the shared expert.
+    std::map<int, std::map<int, std::vector<float>>> neuron_expert_residuals;
+    uint64_t neuron_steer_hash = 0;
+
     std::vector<std::string> antiprompt;
     std::vector<std::string> response_fields;
 

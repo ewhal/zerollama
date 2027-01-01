@@ -664,6 +664,11 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
+    // Sliding-window rings. Unset keeps them on cache_type_k / cache_type_v.
+    bool      cache_type_swa_set = false;
+    ggml_type cache_type_k_swa   = GGML_TYPE_F16;
+    ggml_type cache_type_v_swa   = GGML_TYPE_F16;
+
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers. 0 with moe_cache_auto sizes it from free device memory
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit

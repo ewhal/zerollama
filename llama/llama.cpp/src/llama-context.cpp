@@ -660,12 +660,15 @@ llama_context::llama_context(
     // init the memory module
     if (!hparams.vocab_only) {
         params_mem = {
-            /*.type_k    =*/ params.type_k,
-            /*.type_v    =*/ params.type_v,
-            /*.swa_full  =*/ params.swa_full,
-            /*.ctx_type  =*/ cparams.ctx_type,
-            /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
-            /*.no_alloc  =*/ model.no_alloc(),
+            /*.type_k        =*/ params.type_k,
+            /*.type_v        =*/ params.type_v,
+            /*.swa_full      =*/ params.swa_full,
+            /*.ctx_type      =*/ cparams.ctx_type,
+            /*.mem_other     =*/ llama_get_memory(cparams.ctx_other),
+            /*.no_alloc      =*/ model.no_alloc(),
+            /*.swa_type_set  =*/ params.type_swa_set,
+            /*.type_k_swa    =*/ params.type_k_swa,
+            /*.type_v_swa    =*/ params.type_v_swa,
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
@@ -2412,6 +2415,41 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+void llama_context::set_neuron_residual(int32_t il, const float * data, int32_t n_embd) {
+    const int32_t n_layer = (int32_t) model.hparams.n_layer();
+    const int32_t n_embd_model = (int32_t) model.hparams.n_embd;
+    neuron_steer.ensure(n_layer, n_embd_model);
+    if (n_embd != n_embd_model) {
+        LLAMA_LOG_WARN("%s: n_embd %d != model %d\n", __func__, n_embd, n_embd_model);
+        return;
+    }
+    neuron_steer.set(il, data, n_embd);
+}
+
+void llama_context::set_neuron_expert_residual(int32_t il, int32_t expert, const float * data, int32_t n_embd) {
+    const int32_t n_layer = (int32_t) model.hparams.n_layer();
+    const int32_t n_embd_model = (int32_t) model.hparams.n_embd;
+    const int32_t n_expert = (int32_t) model.hparams.n_expert;
+    neuron_steer.ensure(n_layer, n_embd_model);
+    if (n_embd != n_embd_model) {
+        LLAMA_LOG_WARN("%s: n_embd %d != model %d\n", __func__, n_embd, n_embd_model);
+        return;
+    }
+    if (expert == -1) {
+        neuron_steer.set_shared(il, data, n_embd);
+        return;
+    }
+    if (n_expert <= 0) {
+        LLAMA_LOG_WARN("%s: model has no experts\n", __func__);
+        return;
+    }
+    neuron_steer.set_expert(il, expert, data, n_embd, n_expert);
+}
+
+void llama_context::clear_neuron_residuals() {
+    neuron_steer.clear();
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -3749,6 +3787,7 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.neuron_steer =*/ &neuron_steer,
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
@@ -5201,6 +5240,9 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.type_swa_set                =*/ false,
+        /*.type_k_swa                  =*/ GGML_TYPE_F16,
+        /*.type_v_swa                  =*/ GGML_TYPE_F16,
     };
 
     return result;
@@ -5754,6 +5796,36 @@ int32_t llama_set_adapter_cvec(
     bool res = ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end);
 
     return res ? 0 : -1;
+}
+
+void llama_set_neuron_residual(
+        llama_context * ctx,
+              int32_t   il,
+          const float * data,
+              int32_t   n_embd) {
+    if (ctx == nullptr) {
+        return;
+    }
+    ctx->set_neuron_residual(il, data, n_embd);
+}
+
+void llama_set_neuron_expert_residual(
+        llama_context * ctx,
+              int32_t   il,
+              int32_t   expert,
+          const float * data,
+              int32_t   n_embd) {
+    if (ctx == nullptr) {
+        return;
+    }
+    ctx->set_neuron_expert_residual(il, expert, data, n_embd);
+}
+
+void llama_clear_neuron_residuals(llama_context * ctx) {
+    if (ctx == nullptr) {
+        return;
+    }
+    ctx->clear_neuron_residuals();
 }
 
 //

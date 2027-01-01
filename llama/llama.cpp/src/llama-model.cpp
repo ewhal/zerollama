@@ -3216,6 +3216,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     }
 
     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+        const ggml_type type_k_swa = params.swa_type_set ? params.type_k_swa : params.type_k;
+        const ggml_type type_v_swa = params.swa_type_set ? params.type_v_swa : params.type_v;
+        const bool swa_types_differ = type_k_swa != params.type_k || type_v_swa != params.type_v;
+
         // Use hybrid-iswa for hybrid models with SWA
         return new llama_memory_hybrid_iswa(
             /* model             */ *this,
@@ -3234,7 +3238,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* offload           */ cparams.offload_kqv,
             /* unified           */ cparams.kv_unified,
             /* filter_attn       */ std::move(layers.attn),
-            /* filter_recr       */ std::move(layers.recr));
+            /* filter_recr       */ std::move(layers.recr),
+            /* type_k_swa        */ type_k_swa,
+            /* type_v_swa        */ type_v_swa,
+            /* swa_types_differ  */ swa_types_differ);
     }
 
     if (layers.use_idx) {
@@ -3311,6 +3318,10 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
         GGML_ASSERT(hparams.is_swa_any());
 
+        const ggml_type type_k_swa = params.swa_type_set ? params.type_k_swa : params.type_k;
+        const ggml_type type_v_swa = params.swa_type_set ? params.type_v_swa : params.type_v;
+        const bool swa_types_differ = type_k_swa != params.type_k || type_v_swa != params.type_v;
+
         return new llama_kv_cache_iswa(
                 *this,
                 params.no_alloc,
@@ -3326,7 +3337,10 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
                 layers.share ? llama_get_memory(cparams.ctx_other) : nullptr,
                 filter,
                 layers.reuse,
-                layers.share);
+                layers.share,
+                type_k_swa,
+                type_v_swa,
+                swa_types_differ);
     }
 
     GGML_ASSERT(!hparams.is_swa_any());

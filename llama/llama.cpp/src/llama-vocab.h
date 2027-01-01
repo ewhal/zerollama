@@ -197,6 +197,9 @@ struct llama_vocab {
     // UTF-8 piece (len<=4) -> token id for initial BPE symbols; NULL on miss.
     // WHY: avoid per-char std::string token_to_id (Qwen2 regress without this).
     llama_token find_bpe_piece4(const char * text, size_t len) const;
+    // Load-time merge of a 2–15 byte vocab piece. False on miss or when
+    // LLAMA_BPE_NO_WORDS_TABLE is set. out_n is 1..4.
+    bool find_bpe_words(const char * text, size_t len, llama_token * out_ids, int & out_n) const;
 
     std::vector<char> get_precompiled_charsmap() const;
 

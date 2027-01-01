@@ -155,6 +155,10 @@ llama_memory_i * llama_model_dflash::create_memory(const llama_memory_params & p
     if (hparams.dsv4_hc_mult > 0 || hparams.n_lora_kv > 0) {
         GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
 
+        const ggml_type type_k_swa = params.swa_type_set ? params.type_k_swa : params.type_k;
+        const ggml_type type_v_swa = params.swa_type_set ? params.type_v_swa : params.type_v;
+        const bool swa_types_differ = type_k_swa != params.type_k || type_v_swa != params.type_v;
+
         return new llama_kv_cache_iswa(
                 *this,
                 params.no_alloc,
@@ -170,7 +174,10 @@ llama_memory_i * llama_model_dflash::create_memory(const llama_memory_params & p
                 nullptr,
                 nullptr,
                 nullptr,
-                nullptr);
+                nullptr,
+                type_k_swa,
+                type_v_swa,
+                swa_types_differ);
     }
 
     return llama_model_base::create_memory(params, cparams);

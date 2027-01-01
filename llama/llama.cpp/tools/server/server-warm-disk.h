@@ -119,7 +119,8 @@ inline uint64_t llama_warm_forward(uint64_t id, const char * version, int32_t n_
         float rope_freq_base, float rope_freq_scale,
         float yarn_ext_factor, float yarn_attn_factor,
         float yarn_beta_fast, float yarn_beta_slow,
-        int32_t yarn_orig_ctx, int32_t rope_scaling_type) {
+        int32_t yarn_orig_ctx, int32_t rope_scaling_type,
+        uint64_t neuron_steer_hash = 0) {
     if (version == nullptr) {
         version = "";
     }
@@ -133,6 +134,7 @@ inline uint64_t llama_warm_forward(uint64_t id, const char * version, int32_t n_
     id = llama_warm_mix_f32(id, yarn_beta_slow);
     id = llama_warm_mix(id, (uint64_t) (int64_t) yarn_orig_ctx);
     id = llama_warm_mix(id, (uint64_t) (int64_t) rope_scaling_type);
+    id = llama_warm_mix(id, neuron_steer_hash);
     return id;
 }
 

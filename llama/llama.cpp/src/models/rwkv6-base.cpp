@@ -8,7 +8,8 @@ llm_build_rwkv6_base::llm_build_rwkv6_base(const llm_graph_params & params) :
 ggml_tensor * llm_build_rwkv6_base::build_rwkv6_channel_mix(const llama_layer * layer,
                                                             ggml_tensor *       cur,
                                                             ggml_tensor *       x_prev,
-                                                            llm_arch            arch) const {
+                                                            llm_arch            arch,
+                                                            int                 il) const {
     ggml_tensor * sx = ggml_sub(ctx0, x_prev, cur);
     switch (arch) {
         case LLM_ARCH_RWKV6:
@@ -18,7 +19,9 @@ ggml_tensor * llm_build_rwkv6_base::build_rwkv6_channel_mix(const llama_layer * 
 
                 ggml_tensor * r = ggml_sigmoid(ctx0, build_lora_mm(layer->channel_mix_receptance, xr));
                 ggml_tensor * k = ggml_sqr(ctx0, ggml_relu(ctx0, build_lora_mm(layer->channel_mix_key, xk)));
-                cur             = ggml_mul(ctx0, r, build_lora_mm(layer->channel_mix_value, k));
+                ggml_tensor * v = build_lora_mm(layer->channel_mix_value, k);
+                v               = build_neuron_residual(v, il);
+                cur             = ggml_mul(ctx0, r, v);
             }
             break;
         default:

@@ -105,6 +105,7 @@ llama_model_mamba::graph::graph(const llm_graph_params & params) : llm_build_mam
         } else {
             cur = build_mamba_layer(rs_inp, cur, ubatch, il);
         }
+        cur = build_neuron_residual(cur, il);
 
         if (il == n_layer - 1 && inp_out_ids) {
             cur  = ggml_get_rows(ctx0, cur, inp_out_ids);

@@ -27,7 +27,10 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
     const layer_filter_cb & filter_lid,
     const  layer_reuse_cb & reuse,
                const char * mmap_dir,
-    const layer_filter_cb & filter_mmap) : unified(unified) {
+    const layer_filter_cb & filter_mmap,
+                ggml_type   type_k_swa,
+                ggml_type   type_v_swa,
+                     bool   swa_types_differ) : unified(unified) {
 
     const auto & hparams = model.hparams;
 
@@ -69,10 +72,16 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
             v_trans, offload, unified, size_dsa, n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, filter_dsa, filter_lid, reuse, mmap_dir, filter_mmap);
 
-    LLAMA_LOG_INFO("%s: creating SWA KV cache, size = %u cells\n", __func__, size_swa);
+    const ggml_type swa_k = swa_types_differ ? type_k_swa : type_k;
+    const ggml_type swa_v = swa_types_differ ? type_v_swa : type_v;
+    if (swa_full && (swa_k != type_k || swa_v != type_v)) {
+        LLAMA_LOG_WARN("%s: SWA cache is full-size, so a separate sliding-window type does not shrink it\n", __func__);
+    }
+    LLAMA_LOG_INFO("%s: creating SWA KV cache, size = %u cells, K = %s, V = %s\n",
+            __func__, size_swa, ggml_type_name(swa_k), ggml_type_name(swa_v));
 
     kv_swa = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams, type_k, type_v,
+            model, no_alloc, hparams, swa_k, swa_v,
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, nullptr, filter_swa, reuse, nullptr);
 }

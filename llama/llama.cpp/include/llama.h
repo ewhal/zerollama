@@ -456,6 +456,12 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // Sliding-window rings. type_swa_set false keeps those rings on type_k / type_v.
+        // The rings are a fixed window, so they can stay f16 while the growing caches are quantized.
+        bool           type_swa_set;
+        enum ggml_type type_k_swa;
+        enum ggml_type type_v_swa;
     };
 
     struct llama_model_tensor_override {
@@ -809,6 +815,26 @@ extern "C" {
                          int32_t   n_embd,
                          int32_t   il_start,
                          int32_t   il_end);
+
+    // Dense residual steer: set layer il's residual vector (n_embd floats).
+    // Call llama_clear_neuron_residuals before applying a new set so a steered
+    // batch cannot leave its vector for the next unsteered batch.
+    LLAMA_API void llama_set_neuron_residual(
+            struct llama_context * ctx,
+                         int32_t   il,
+                     const float * data,
+                         int32_t   n_embd);
+
+    // MoE: expert >= 0 is a routed expert; expert == -1 is the shared expert.
+    LLAMA_API void llama_set_neuron_expert_residual(
+            struct llama_context * ctx,
+                         int32_t   il,
+                         int32_t   expert,
+                     const float * data,
+                         int32_t   n_embd);
+
+    LLAMA_API void llama_clear_neuron_residuals(
+            struct llama_context * ctx);
 
     //
     // Memory

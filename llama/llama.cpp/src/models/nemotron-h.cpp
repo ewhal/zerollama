@@ -231,6 +231,8 @@ llama_model_nemotron_h::graph::graph(const llm_graph_params & params) :
         if (hparams.is_recr(il)) {
             // ssm layer //
             cur = build_mamba2_layer(inp->get_recr(), cur, ubatch, il);
+            // Recurrent layers have no ffn_down. The address is ssm_out.
+            cur = build_neuron_residual(cur, il);
         } else if (hparams.n_ff(il) == 0) {
             // attention layer //
             cur = build_attention_layer(cur, inp->get_attn(), n_embd_head, il);

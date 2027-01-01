@@ -8,6 +8,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-neuron-steer.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -164,6 +165,12 @@ struct llama_context {
                 int32_t   n_embd,
                 int32_t   il_start,
                 int32_t   il_end);
+
+    // Residual steer: set one layer's dense/expert/shared residual vector (n_embd floats).
+    // Clear all layers with clear_neuron_residuals. Graph inputs read these each decode.
+    void set_neuron_residual(int32_t il, const float * data, int32_t n_embd);
+    void set_neuron_expert_residual(int32_t il, int32_t expert, const float * data, int32_t n_embd);
+    void clear_neuron_residuals();
 
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
@@ -378,6 +385,7 @@ private:
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
+    llama_neuron_steer      neuron_steer;
 
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 

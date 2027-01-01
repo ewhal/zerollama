@@ -160,7 +160,7 @@ llama_model_rwkv6::graph::graph(const llm_graph_params & params) :
             x_prev   = ggml_get_rows(ctx0, x_prev, inp_out_ids);
             cur      = ggml_get_rows(ctx0, cur, inp_out_ids);
         }
-        cur = build_rwkv6_channel_mix(layer, ffn_norm, x_prev, LLM_ARCH_RWKV6);
+        cur = build_rwkv6_channel_mix(layer, ffn_norm, x_prev, LLM_ARCH_RWKV6, il);
         cur = ggml_add(ctx0, cur, ffn_inp);
 
         if (hparams.rescale_every_n_layers != 0 && (il + 1) % hparams.rescale_every_n_layers == 0) {

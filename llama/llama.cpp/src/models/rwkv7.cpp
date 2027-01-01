@@ -190,6 +190,7 @@ llama_model_rwkv7::graph::graph(const llm_graph_params & params) :
             x_prev   = ggml_get_rows(ctx0, x_prev, inp_out_ids);
         }
         cur = build_rwkv7_channel_mix(layer, ffn_norm, x_prev, LLM_ARCH_RWKV7);
+        cur = build_neuron_residual(cur, il);
         cur = ggml_add(ctx0, cur, ffn_inp);
 
         cur = build_cvec(cur, il);

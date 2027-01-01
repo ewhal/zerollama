@@ -1,5 +1,6 @@
 #include "llama-graph.h"
 
+#include "llama-neuron-steer.h"
 #include "llama-shortlist.h"
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -1869,6 +1870,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    neuron_steer     (params.neuron_steer),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -1900,6 +1902,240 @@ ggml_tensor * llm_graph_context::build_cvec(
          ggml_tensor * cur,
                  int   il) const {
     return cvec->apply_to(ctx0, cur, il);
+}
+
+void llm_graph_input_neuron_steer::set_input(const llama_ubatch * ubatch) {
+    GGML_UNUSED(ubatch);
+    if (vec == nullptr) {
+        return;
+    }
+    std::vector<float> zeros((size_t) n_embd, 0.0f);
+    const float * src = zeros.data();
+    if (steer != nullptr) {
+        if (const float * v = steer->get(il)) {
+            src = v;
+        }
+    }
+    ggml_backend_tensor_set(vec, src, 0, (size_t) n_embd * sizeof(float));
+}
+
+bool llm_graph_input_neuron_steer::can_reuse(const llm_graph_params & params) {
+    GGML_UNUSED(params);
+    // Topology is fixed: one F32[n_embd] input per dense layer.
+    return vec != nullptr && vec->ne[0] == n_embd;
+}
+
+ggml_tensor * llm_graph_context::build_neuron_residual(
+         ggml_tensor * cur,
+                 int   il) const {
+    auto inp = std::make_unique<llm_graph_input_neuron_steer>(n_embd, il, neuron_steer);
+
+    ggml_tensor * vec = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_embd);
+    ggml_set_input(vec);
+    ggml_set_name(vec, ("neuron_res_" + std::to_string(il)).c_str());
+    inp->vec = vec;
+    cb(vec, "neuron_res", il);
+
+    res->add_input(std::move(inp));
+
+    return ggml_add(ctx0, cur, vec);
+}
+
+void llm_graph_input_neuron_mul::set_input(const llama_ubatch * ubatch) {
+    GGML_UNUSED(ubatch);
+    if (fac == nullptr) {
+        return;
+    }
+    std::vector<float> ones((size_t) n_ff, 1.0f);
+    const float * src = ones.data();
+    if (steer != nullptr) {
+        int32_t got = 0;
+        if (const float * v = steer->get_mul_dense(il, &got)) {
+            if (got == (int32_t) n_ff) {
+                src = v;
+            }
+        }
+    }
+    ggml_backend_tensor_set(fac, src, 0, (size_t) n_ff * sizeof(float));
+}
+
+bool llm_graph_input_neuron_mul::can_reuse(const llm_graph_params & params) {
+    GGML_UNUSED(params);
+    return fac != nullptr && fac->ne[0] == n_ff;
+}
+
+ggml_tensor * llm_graph_context::build_neuron_mul(
+         ggml_tensor * cur,
+                 int   il) const {
+    const int64_t n_ff_cur = cur->ne[0];
+    auto inp = std::make_unique<llm_graph_input_neuron_mul>(n_ff_cur, il, neuron_steer);
+
+    ggml_tensor * fac = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_ff_cur);
+    ggml_set_input(fac);
+    ggml_set_name(fac, ("neuron_mul_" + std::to_string(il)).c_str());
+    inp->fac = fac;
+    cb(fac, "neuron_mul", il);
+
+    res->add_input(std::move(inp));
+
+    return ggml_mul(ctx0, cur, fac);
+}
+
+void llm_graph_input_neuron_mul_moe::set_input(const llama_ubatch * ubatch) {
+    GGML_UNUSED(ubatch);
+    if (table == nullptr) {
+        return;
+    }
+    const size_t n = (size_t) n_ff * (size_t) n_expert;
+    std::vector<float> ones(n, 1.0f);
+    if (steer != nullptr) {
+        if (const auto * slots = steer->get_mul_moe(il)) {
+            for (const auto & s : *slots) {
+                if (s.expert < 0 || s.expert >= (int32_t) n_expert) {
+                    continue;
+                }
+                if (s.channel < 0 || s.channel >= (int32_t) n_ff) {
+                    continue;
+                }
+                ones[(size_t) s.expert * (size_t) n_ff + (size_t) s.channel] *= s.factor;
+            }
+        }
+    }
+    ggml_backend_tensor_set(table, ones.data(), 0, n * sizeof(float));
+}
+
+bool llm_graph_input_neuron_mul_moe::can_reuse(const llm_graph_params & params) {
+    GGML_UNUSED(params);
+    return table != nullptr && table->ne[0] == n_ff && table->ne[1] == n_expert;
+}
+
+ggml_tensor * llm_graph_context::build_neuron_mul_moe(
+         ggml_tensor * cur,
+         ggml_tensor * ids,
+                 int   il) const {
+    // cur: [n_ff, n_expert_used, n_tokens]; ids selects expert ids into a
+    // [n_ff, n_expert] ones-or-slots table.
+    const int64_t n_ff_cur = cur->ne[0];
+    const int64_t n_exp = model.hparams.n_expert > 0 ? model.hparams.n_expert : 1;
+    auto inp = std::make_unique<llm_graph_input_neuron_mul_moe>(n_ff_cur, n_exp, il, neuron_steer);
+
+    ggml_tensor * tab = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_ff_cur, n_exp);
+    ggml_set_input(tab);
+    ggml_set_name(tab, ("neuron_mul_moe_" + std::to_string(il)).c_str());
+    inp->table = tab;
+    cb(tab, "neuron_mul_moe", il);
+
+    res->add_input(std::move(inp));
+
+    ggml_tensor * scale = ggml_get_rows(ctx0, tab, ids);
+    return ggml_mul(ctx0, cur, scale);
+}
+
+class llm_graph_input_neuron_moe : public llm_graph_input_i {
+public:
+    llm_graph_input_neuron_moe(int64_t n_embd, int64_t n_expert, int il, const llama_neuron_steer * steer)
+        : n_embd(n_embd), n_expert(n_expert), il(il), steer(steer) {}
+    ~llm_graph_input_neuron_moe() override = default;
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_UNUSED(ubatch);
+        if (table == nullptr) {
+            return;
+        }
+        const size_t n = (size_t) n_embd * (size_t) n_expert;
+        std::vector<float> zeros(n, 0.0f);
+        const float * src = zeros.data();
+        if (steer != nullptr) {
+            int32_t got = 0;
+            if (const float * v = steer->get_expert_table(il, &got)) {
+                if (got == (int32_t) n_expert) {
+                    src = v;
+                }
+            }
+        }
+        ggml_backend_tensor_set(table, src, 0, n * sizeof(float));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        GGML_UNUSED(params);
+        return table != nullptr && table->ne[0] == n_embd && table->ne[1] == n_expert;
+    }
+
+    ggml_tensor * table = nullptr;
+    const int64_t n_embd;
+    const int64_t n_expert;
+    const int     il;
+    const llama_neuron_steer * steer;
+};
+
+class llm_graph_input_neuron_shared : public llm_graph_input_i {
+public:
+    llm_graph_input_neuron_shared(int64_t n_embd, int il, const llama_neuron_steer * steer)
+        : n_embd(n_embd), il(il), steer(steer) {}
+    ~llm_graph_input_neuron_shared() override = default;
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_UNUSED(ubatch);
+        if (vec == nullptr) {
+            return;
+        }
+        std::vector<float> zeros((size_t) n_embd, 0.0f);
+        const float * src = zeros.data();
+        if (steer != nullptr) {
+            if (const float * v = steer->get_shared(il)) {
+                src = v;
+            }
+        }
+        ggml_backend_tensor_set(vec, src, 0, (size_t) n_embd * sizeof(float));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        GGML_UNUSED(params);
+        return vec != nullptr && vec->ne[0] == n_embd;
+    }
+
+    ggml_tensor * vec = nullptr;
+    const int64_t n_embd;
+    const int     il;
+    const llama_neuron_steer * steer;
+};
+
+ggml_tensor * llm_graph_context::build_neuron_moe_residual(
+         ggml_tensor * experts,
+         ggml_tensor * selected_experts,
+         ggml_tensor * weights,
+             int64_t   n_expert_table,
+                 int   il) const {
+    auto inp = std::make_unique<llm_graph_input_neuron_moe>(n_embd, n_expert_table, il, neuron_steer);
+    ggml_tensor * table = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_expert_table);
+    ggml_set_input(table);
+    ggml_set_name(table, ("neuron_moe_" + std::to_string(il)).c_str());
+    inp->table = table;
+    cb(table, "neuron_moe", il);
+    res->add_input(std::move(inp));
+
+    const int64_t n_tokens_cur = experts->ne[2];
+    ggml_tensor * tab = ggml_reshape_3d(ctx0, table, n_embd, n_expert_table, 1);
+    if (n_tokens_cur > 1) {
+        tab = ggml_repeat_4d(ctx0, tab, n_embd, n_expert_table, n_tokens_cur, 1);
+    }
+    ggml_tensor * gathered = ggml_get_rows(ctx0, tab, selected_experts);
+    ggml_tensor * weighted = ggml_mul(ctx0, gathered, weights);
+    return ggml_add(ctx0, experts, weighted);
+}
+
+ggml_tensor * llm_graph_context::build_neuron_shared_residual(
+         ggml_tensor * cur,
+                 int   il) const {
+    auto inp = std::make_unique<llm_graph_input_neuron_shared>(n_embd, il, neuron_steer);
+    ggml_tensor * vec = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_embd);
+    ggml_set_input(vec);
+    ggml_set_name(vec, ("neuron_shexp_" + std::to_string(il)).c_str());
+    inp->vec = vec;
+    cb(vec, "neuron_shexp", il);
+    res->add_input(std::move(inp));
+
+    return ggml_add(ctx0, cur, vec);
 }
 
 ggml_tensor * llm_graph_context::build_hadamard_input(
@@ -2465,6 +2701,25 @@ ggml_tensor * llm_graph_context::build_ffn(
         cb(cur, "ffn_gate_par", il);
     }
 
+    const bool is_trunk_layer =
+        neuron_steer != nullptr &&
+        down != nullptr &&
+        il >= 0 &&
+        (uint32_t) il < hparams.n_layer();
+
+    const bool is_dense_down =
+        is_trunk_layer && (
+            down == model.layers[il].ffn_down ||
+            (arch == LLM_ARCH_T5ENCODER && down == model.layers[il].ffn_down_enc)
+        );
+    const bool is_shexp_down =
+        is_trunk_layer && down == model.layers[il].ffn_down_shexp;
+
+    // Pre-down multiplicative steer (identity ones when unset), scoped to trunk FFN down projections.
+    if (is_dense_down) {
+        cur = build_neuron_mul(cur, il);
+    }
+
     if (down) {
         cur = build_lora_mm(down, cur);
     }
@@ -2475,6 +2730,15 @@ ggml_tensor * llm_graph_context::build_ffn(
 
     if (down_b) {
         cur = ggml_add(ctx0, cur, down_b);
+    }
+
+    // Post-down additive residual steer (dense and shared expert; zeros when unset).
+    if (cur->ne[0] == n_embd) {
+        if (is_dense_down) {
+            cur = build_neuron_residual(cur, il);
+        } else if (is_shexp_down) {
+            cur = build_neuron_shared_residual(cur, il);
+        }
     }
 
     return cur;
@@ -2864,6 +3128,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
+        // Neuron mul on expert activation before down (match selected expert id).
+        if (neuron_steer != nullptr && down_exps != nullptr &&
+                down_exps->ne[1] == this->n_embd &&
+                il >= 0 && (uint32_t) il < hparams.n_layer() && ids != nullptr) {
+            cur = build_neuron_mul_moe(cur, ids, il);
+        }
+
         ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, il); // [n_embd, n_expert_used, n_tokens]
         cb(experts, "ffn_moe_down", il);
 
@@ -2906,6 +3177,42 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (!weight_before_ffn) {
         experts = ggml_mul(ctx0, experts, weights);
         cb(experts, "ffn_moe_weighted", il);
+    }
+
+    // Centralized routed-MoE residual steer (zeros when unset).
+    // Guard experts->ne[0] == this->n_embd so latent-space MoE (e.g. kimi-k3/k31) stays unhooked.
+    if (neuron_steer != nullptr && down_exps != nullptr &&
+            experts->ne[0] == this->n_embd &&
+            il >= 0 && (uint32_t) il < hparams.n_layer()) {
+        ggml_tensor * steer_weights = weights;
+        ggml_tensor * down_exps_s = get_weight_scale(down_exps);
+
+        if (weight_before_ffn) {
+            // Edge case 1 (LLM_ARCH_LLAMA4): sigmoid routing weight already scaled the expert
+            // input; use ones so the residual is raw * W_down_e[:, n] without double-weighting.
+            steer_weights = ggml_fill(ctx0,
+                    ggml_new_tensor(ctx0, GGML_TYPE_F32, GGML_MAX_DIMS, weights->ne),
+                    1.0f);
+            cb(steer_weights, "ffn_moe_neuron_ones", il);
+        } else if (arch == LLM_ARCH_GEMMA4 && down_exps_s != nullptr && ggml_nelements(down_exps_s) == n_expert) {
+            // Edge case 2 (LLM_ARCH_GEMMA4): Gemma 4 folds ffn_down_exps scale inside
+            // build_lora_mm_id before experts *= weights; residual must multiply by scale_e * w_e.
+            const int64_t n_tokens_cur = experts->ne[2];
+            ggml_tensor * s = ggml_reshape_3d(ctx0, down_exps_s, 1, n_expert, 1);
+            s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens_cur, 1);
+            s = ggml_get_rows(ctx0, s, selected_experts);
+            steer_weights = ggml_mul(ctx0, weights, s);
+        }
+
+        // Edge case 3 (LLM_ARCH_ZAYA1): router counts one skip class beyond down_exps;
+        // size host table to down_exps->ne[2].
+        int64_t n_steer_expert = n_expert;
+        if (arch == LLM_ARCH_ZAYA1) {
+            n_steer_expert = down_exps->ne[2];
+        }
+
+        experts = build_neuron_moe_residual(experts, selected_experts, steer_weights, n_steer_expert, il);
+        cb(experts, "ffn_moe_neuron", il);
     }
 
     ggml_build_forward_expand(gf, experts);

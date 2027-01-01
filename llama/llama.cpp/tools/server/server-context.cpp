@@ -618,6 +618,10 @@ struct server_slot {
             if (!lora_get_enabled_ids(prompt.lora).empty()) {
                 return;
             }
+            // Steered residuals change the KV; keep them out of the warm disk.
+            if (prompt.neuron_steer_hash != 0) {
+                return;
+            }
             if (saved == nullptr && prompt_cache.contains(prompt)) {
                 return;
             }
@@ -707,8 +711,8 @@ struct server_slot {
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, uint64_t neuron_steer_hash_new = 0) {
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx, neuron_steer_hash_new);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         } else if (prompt.logits_hash != 0 && prompt.logits_n == (int32_t) prompt.tokens.size() && !prompt.logits.empty()) {
@@ -965,9 +969,13 @@ struct server_slot {
             return false;
         }
 
+        const uint64_t hash_a = task->params.neuron_steer_hash;
+        const uint64_t hash_b = other_slot.task->params.neuron_steer_hash;
+
         return task->type == other_slot.task->type
             && inp_embd.size() == other_slot.inp_embd.size()
-            && are_lora_equal(lora, other_slot.lora);
+            && are_lora_equal(lora, other_slot.lora)
+            && hash_a == hash_b;
     }
 
     // returns -1 if the generation is limitless
@@ -998,9 +1006,17 @@ struct server_slot {
     }
 
 
-    // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
+    // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match.
+    // a fixed seed must emit the target's own samples, which sample-and-match already does.
+    // rejection can keep a draft token plain decoding would not have drawn.
     bool use_spec_rejection() const {
-        return task && task->params.sampling.temp > 0.0f;
+        if (!task || task->params.sampling.temp <= 0.0f) {
+            return false;
+        }
+        if (task->params.sampling.seed != LLAMA_DEFAULT_SEED) {
+            return false;
+        }
+        return true;
     }
 
     void add_token(const completion_token_output & token) {
@@ -2346,6 +2362,11 @@ private:
                     id = llama_warm_mix(id, (uint64_t) llama_n_ctx_seq(ctx_tgt));
                     id = llama_warm_mix(id, (uint64_t) params_base.cache_type_k);
                     id = llama_warm_mix(id, (uint64_t) params_base.cache_type_v);
+                    if (params_base.cache_type_swa_set) {
+                        id = llama_warm_mix(id, 1);
+                        id = llama_warm_mix(id, (uint64_t) params_base.cache_type_k_swa);
+                        id = llama_warm_mix(id, (uint64_t) params_base.cache_type_v_swa);
+                    }
                     id = llama_warm_mix(id, (uint64_t) params_base.flash_attn_type);
                     id = llama_warm_mix(id, params_base.kv_unified ? 1 : 0);
                     id = llama_warm_mix(id, ctx_dft ? 1 : 0);
@@ -2771,7 +2792,7 @@ private:
 
         const auto lora = get_task_lora(task);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+        if (!slot.prompt_load(*prompt_cache, task.tokens, lora, task.params.neuron_steer_hash)) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
@@ -2781,7 +2802,7 @@ private:
 
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                if (!slot.prompt_load(*prompt_cache, task.tokens, lora, task.params.neuron_steer_hash)) {
                     slot.prompt_clear();
                 }
             }
@@ -2857,7 +2878,14 @@ private:
                 SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
             }
         }
+        if (slot.prompt.neuron_steer_hash != task.params.neuron_steer_hash) {
+            SLT_TRC(slot, "clearing cache for neuron steer change. hash %" PRIu64 " -> %" PRIu64 "\n",
+                    slot.prompt.neuron_steer_hash, task.params.neuron_steer_hash);
+            // Drop the KV too: prompt.clear() alone leaves an unsteered prefix in place.
+            slot.prompt_clear();
+        }
         slot.lora = task_loras;
+        slot.prompt.neuron_steer_hash = task.params.neuron_steer_hash;
 
         // if using alora, make sure it's only a single one requested and active
         size_t alora_invocation_start = task.tokens.size();
@@ -5012,7 +5040,31 @@ private:
                 slot_batched->lora[alora_disabled_id].scale = alora_scale;
             }
 
+            // Dense / MoE residual steer: always clear then set so a steered
+            // batch cannot leave its vector for the next unsteered batch.
+            llama_clear_neuron_residuals(ctx_tgt);
+            if (slot_batched->task) {
+                for (const auto & kv : slot_batched->task->params.neuron_residuals) {
+                    if (kv.second.empty()) {
+                        continue;
+                    }
+                    llama_set_neuron_residual(ctx_tgt, kv.first, kv.second.data(), (int32_t) kv.second.size());
+                }
+                for (const auto & layer_kv : slot_batched->task->params.neuron_expert_residuals) {
+                    for (const auto & exp_kv : layer_kv.second) {
+                        if (exp_kv.second.empty()) {
+                            continue;
+                        }
+                        llama_set_neuron_expert_residual(
+                            ctx_tgt, layer_kv.first, exp_kv.first,
+                            exp_kv.second.data(), (int32_t) exp_kv.second.size());
+                    }
+                }
+            }
+
             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
+        } else {
+            llama_clear_neuron_residuals(ctx_tgt);
         }
 
         int32_t off_next = 0;

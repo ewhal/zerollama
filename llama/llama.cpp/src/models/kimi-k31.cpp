@@ -364,6 +364,7 @@ llama_model_kimi_k31::graph::graph(const llm_graph_params & params) :
             cur = kimi_k31_situ(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
             cur = build_lora_mm(layer.ffn_down, cur);
             cb(cur, "ffn_out", il);
+            cur = build_neuron_residual(cur, il);
         } else {
             cur = build_latent_moe(cur, layer, n_embd_latent, il);
         }
@@ -694,6 +695,7 @@ ggml_tensor * llama_model_kimi_k31::graph::build_latent_moe(
         ggml_tensor * sh = kimi_k31_situ(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
         sh = build_lora_mm(layer.ffn_down_shexp, sh);
         cb(sh, "ffn_shexp", il);
+        sh = build_neuron_shared_residual(sh, il);
         moe_out = ggml_add(ctx0, moe_out, sh);
     }
 

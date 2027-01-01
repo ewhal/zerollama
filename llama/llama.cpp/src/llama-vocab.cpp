@@ -502,6 +502,229 @@ struct llm_bpe_piece4_table {
 };
 
 
+// Load-time piece → ids (toks K5). WHY: most English pretok words are a vocab
+// piece. Probing a table filled by the real merger skips BPE on the first sight
+// of that piece. The value is the merge result, not "this string's own token id"
+// — some pieces do not BPE back to themselves. ≤4 ids (same cap as the session
+// cache). Opt-out: LLAMA_BPE_NO_WORDS_TABLE=1 (table still built; lookup skips).
+struct llm_bpe_words_table {
+    static constexpr size_t MIN_KEY = 2;
+    static constexpr size_t MAX_KEY = 15;
+    static constexpr size_t MAX_IDS = 4;
+
+    struct entry {
+        uint8_t     key_len = 0; // 0 => empty
+        uint8_t     n_ids   = 0;
+        uint8_t     key[MAX_KEY];
+        llama_token ids[MAX_IDS];
+    };
+
+    std::vector<entry> slots;
+    uint32_t mask = 0;
+    size_t   n    = 0;
+
+    void clear() {
+        slots.clear();
+        mask = 0;
+        n = 0;
+    }
+
+    bool empty() const { return n == 0; }
+
+    static uint64_t hash_bytes(const char * p, size_t len) {
+        uint64_t h = 0xcbf29ce484222325ULL ^ (uint64_t) len;
+        for (size_t i = 0; i < len; ++i) {
+            h ^= (uint8_t) p[i];
+            h *= 0x100000001b3ULL;
+        }
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdULL;
+        h ^= h >> 33;
+        return h;
+    }
+
+    void init(size_t n_hint) {
+        uint32_t cap = 16;
+        const uint32_t need = (uint32_t) std::max<size_t>(n_hint * 2 + 1, 16);
+        while (cap < need) {
+            cap <<= 1;
+        }
+        slots.assign(cap, entry{});
+        mask = cap - 1;
+        n = 0;
+    }
+
+    bool insert(const char * p, size_t len, const llama_token * ids, int n_ids) {
+        if (slots.empty() || len < MIN_KEY || len > MAX_KEY) {
+            return false;
+        }
+        if (n_ids <= 0 || n_ids > (int) MAX_IDS) {
+            return false;
+        }
+        uint32_t idx = (uint32_t) hash_bytes(p, len) & mask;
+        for (size_t probes = 0; probes < slots.size(); ++probes) {
+            entry & e = slots[idx];
+            if (e.key_len == 0) {
+                e.key_len = (uint8_t) len;
+                e.n_ids = (uint8_t) n_ids;
+                std::memcpy(e.key, p, len);
+                for (int i = 0; i < n_ids; ++i) {
+                    e.ids[i] = ids[i];
+                }
+                n++;
+                return true;
+            }
+            if (e.key_len == (uint8_t) len && std::memcmp(e.key, p, len) == 0) {
+                return false; // keep first
+            }
+            idx = (idx + 1) & mask;
+        }
+        return false;
+    }
+
+    bool lookup(const char * p, size_t len, llama_token * out_ids, int & out_n) const {
+        if (slots.empty() || len < MIN_KEY || len > MAX_KEY) {
+            return false;
+        }
+        uint32_t idx = (uint32_t) hash_bytes(p, len) & mask;
+        for (size_t probes = 0; probes < slots.size(); ++probes) {
+            const entry & e = slots[idx];
+            if (e.key_len == 0) {
+                return false;
+            }
+            if (e.key_len == (uint8_t) len && std::memcmp(e.key, p, len) == 0) {
+                out_n = (int) e.n_ids;
+                for (int i = 0; i < out_n; ++i) {
+                    out_ids[i] = e.ids[i];
+                }
+                return true;
+            }
+            idx = (idx + 1) & mask;
+        }
+        return false;
+    }
+};
+
+// Run the short id-pair merger on one piece. False when a symbol stays unresolved,
+// the chain exceeds 64 symbols, or the result is not 1..max_out ids.
+// WHY the same walk as merge_symbols_linear: the table must match encode, including
+// pieces that do not collapse to their own token id.
+static bool llm_bpe_merge_ids(
+        const llm_bpe_id_pair_table & pairs,
+        const llm_bpe_piece4_table & piece4,
+        const char * wdata, size_t wsize,
+        llama_token * out, int max_out, int & out_n) {
+    struct wsym {
+        int prev;
+        int next;
+        int n;
+        llama_token id;
+    };
+    wsym syms[64];
+    int nsym = 0;
+    size_t offset = 0;
+    while (offset < wsize) {
+        if (nsym >= 64) {
+            return false;
+        }
+        const size_t char_len = std::min(wsize - offset, (size_t) unicode_len_utf8(wdata[offset]));
+        wsym & s = syms[nsym];
+        s.n = (int) char_len;
+        s.id = piece4.lookup(wdata + offset, char_len);
+        s.prev = nsym - 1;
+        offset += char_len;
+        s.next = offset == wsize ? -1 : nsym + 1;
+        nsym++;
+    }
+    if (nsym == 0) {
+        return false;
+    }
+
+    int ranks[64];
+    llama_token merged_ids[64];
+    for (int i = 0; i < nsym; ++i) {
+        ranks[i] = INT_MAX;
+        merged_ids[i] = LLAMA_TOKEN_NULL;
+    }
+    auto refresh = [&](int i) {
+        ranks[i] = INT_MAX;
+        merged_ids[i] = LLAMA_TOKEN_NULL;
+        if (i < 0 || i >= nsym) {
+            return;
+        }
+        const int j = syms[i].next;
+        if (j < 0) {
+            return;
+        }
+        if (syms[i].n == 0 || syms[j].n == 0) {
+            return;
+        }
+        if (syms[i].id == LLAMA_TOKEN_NULL || syms[j].id == LLAMA_TOKEN_NULL) {
+            return;
+        }
+        int rank = -1;
+        llama_token merged = LLAMA_TOKEN_NULL;
+        if (!pairs.lookup(syms[i].id, syms[j].id, rank, merged)) {
+            return;
+        }
+        ranks[i] = rank;
+        merged_ids[i] = merged;
+    };
+    for (int i = 0; i < nsym; ++i) {
+        if (syms[i].n > 0 && syms[i].next >= 0) {
+            refresh(i);
+        }
+    }
+    while (true) {
+        int best_rank = INT_MAX;
+        int best_i = -1;
+        for (int i = 0; i < nsym; ++i) {
+            if (syms[i].n == 0) {
+                continue;
+            }
+            if (ranks[i] < best_rank) {
+                best_rank = ranks[i];
+                best_i = i;
+            }
+        }
+        if (best_i < 0 || best_rank == INT_MAX) {
+            break;
+        }
+        const int left = best_i;
+        const int right = syms[left].next;
+        if (right < 0 || syms[right].n == 0) {
+            ranks[left] = INT_MAX;
+            continue;
+        }
+        syms[left].n += syms[right].n;
+        syms[left].id = merged_ids[left];
+        syms[right].n = 0;
+        syms[right].id = LLAMA_TOKEN_NULL;
+        ranks[right] = INT_MAX;
+        syms[left].next = syms[right].next;
+        if (syms[right].next >= 0) {
+            syms[syms[right].next].prev = left;
+        }
+        refresh(left);
+        if (syms[left].prev >= 0) {
+            refresh(syms[left].prev);
+        }
+    }
+
+    out_n = 0;
+    for (int i = 0; i < nsym; ++i) {
+        if (syms[i].n == 0) {
+            continue;
+        }
+        if (syms[i].id == LLAMA_TOKEN_NULL || out_n >= max_out) {
+            return false;
+        }
+        out[out_n++] = syms[i].id;
+    }
+    return out_n > 0;
+}
+
+
 // Per-tokenize() short pretok → token-id sequence cache (gigatoken T25/T26 lessons).
 // WHY: after id-pair merge is cheap, repeated pretokens (system prompts, boilerplate,
 // research megaprompt seeds) still re-run merge from scratch. Memoizing ≤15-byte words
@@ -1315,7 +1538,11 @@ struct llm_tokenizer_bpe_session {
     }
 
     virtual void tokenize(const std::string & text, std::vector<llama_token> & output) {
-        int final_prev_index = -1;
+        // One token per byte is the upper bound (byte fallback). Avoid growing
+        // the result once per word.
+        if (output.capacity() < output.size() + text.size() + 8) {
+            output.reserve(output.size() + text.size() + 8);
+        }
         unicode_pretok_blob pretok_blob;
         bool use_blob = false;
         auto tok_pre = vocab.get_pre_type();
@@ -1364,7 +1591,6 @@ struct llm_tokenizer_bpe_session {
             }
         }
 
-        symbols_final.clear();
         const bool use_id_pairs = vocab.has_bpe_id_pairs();
         // WHY (0120): init pretok cache once per session, not per tokenize() call.
         // tokenizer_st_partition invokes session.tokenize() once per text fragment between
@@ -1377,6 +1603,45 @@ struct llm_tokenizer_bpe_session {
             pretok_cache.init(want_cache);
             pretok_cache_ready = true;
         }
+
+        // Emit each finished symbol as soon as the word is done. The old path
+        // appended every symbol onto a prev/next chain and walked it after the
+        // last word. That walk was insertion order of n>0 symbols, which is the
+        // order process_word already produces.
+        auto emit_symbol = [&](const llm_symbol & symbol) {
+            if (symbol.n == 0) {
+                return;
+            }
+            if (use_id_pairs && symbol.id != LLAMA_TOKEN_NULL) {
+                output.push_back(symbol.id);
+                return;
+            }
+
+            const std::string str(symbol.text, symbol.n);
+            const auto token = vocab.text_to_token(str);
+
+            if (token == LLAMA_TOKEN_NULL && tok_pre == LLAMA_VOCAB_PRE_TYPE_SOPRANO) {
+                output.push_back(vocab.token_unk());
+            } else if (token == LLAMA_TOKEN_NULL) {
+                for (auto j = str.begin(); j != str.end(); ++j) {
+                    llama_token token_multibyte = LLAMA_TOKEN_NULL;
+                    if (tokenizer.pre.byte_encode) {
+                        std::string byte_str(1, *j);
+                        token_multibyte = vocab.text_to_token(byte_str);
+                    } else {
+                        static const char * hex = "0123456789ABCDEF";
+                        const uint8_t ch = (uint8_t) *j;
+                        const char buf[7] = { '<', '0', 'x', hex[ch >> 4], hex[ch & 15], '>', 0 };
+                        token_multibyte = vocab.text_to_token(buf);
+                    }
+                    if (token_multibyte != LLAMA_TOKEN_NULL) {
+                        output.push_back(token_multibyte);
+                    }
+                }
+            } else {
+                output.push_back(token);
+            }
+        };
 
         if (vocab.get_metaspace_prepend_scheme() == LLAMA_METASPACE_PREPEND_SCHEME_ALWAYS) {
             // Metaspace pre-tokenizer (prepend_scheme = "always"): each non-newline chunk starts with an escaped space, and each escaped space starts a new word
@@ -1401,23 +1666,39 @@ struct llm_tokenizer_bpe_session {
         }
 
         auto process_word = [&](const char * wdata, size_t wsize) {
+            // Gemma/MMBERT all-newline words are a whole-token hit, not a merge.
+            // The words table is the ordinary merge, so it must not answer these.
+            bool whole_nl = false;
+            if (tok_pre == LLAMA_VOCAB_PRE_TYPE_GEMMA4 || tok_pre == LLAMA_VOCAB_PRE_TYPE_MMBERT) {
+                whole_nl = true;
+                for (size_t i = 0; i < wsize; ++i) {
+                    if (wdata[i] != '\n') {
+                        whole_nl = false;
+                        break;
+                    }
+                }
+            }
+            // Load-time words table (toks K5). Before the session cache: a vocab
+            // piece is known at load, so the first occurrence skips merge too.
+            // ignore_merges consumes the whole word as one id when it exists.
+            if (use_id_pairs && !vocab.get_ignore_merges() && !whole_nl) {
+                llama_token wids[llm_bpe_words_table::MAX_IDS];
+                int wn = 0;
+                if (vocab.find_bpe_words(wdata, wsize, wids, wn)) {
+                    for (int ci = 0; ci < wn; ++ci) {
+                        output.push_back(wids[ci]);
+                    }
+                    return;
+                }
+            }
+
             // Cache hit: skip merge entirely. Append one symbol per cached id.
             if (use_id_pairs) {
                 llama_token cached_ids[llm_bpe_pretok_cache::MAX_IDS];
                 int cached_n = 0;
                 if (pretok_cache.lookup(wdata, wsize, cached_ids, cached_n)) {
                     for (int ci = 0; ci < cached_n; ++ci) {
-                        llm_symbol sym;
-                        sym.text = wdata;
-                        sym.n = wsize;
-                        sym.prev = final_prev_index;
-                        sym.next = -1;
-                        sym.id = cached_ids[ci];
-                        if (final_prev_index != -1) {
-                            symbols_final[final_prev_index].next = symbols_final.size();
-                        }
-                        symbols_final.emplace_back(sym);
-                        final_prev_index = (int) symbols_final.size() - 1;
+                        output.push_back(cached_ids[ci]);
                     }
                     return;
                 }
@@ -1528,7 +1809,7 @@ struct llm_tokenizer_bpe_session {
                 && wsize <= llm_bpe_pretok_cache::MAX_KEY
                 && nsym_initial >= 3;
 
-            // add the finished tokens to the final list keeping correct order for next and prev
+            // Emit surviving symbols in vector order. That matches the old prev/next walk.
             for (auto & sym : symbols) {
                 if (sym.n > 0) {
                     if (cacheable) {
@@ -1538,13 +1819,7 @@ struct llm_tokenizer_bpe_session {
                             result_ids[result_n++] = sym.id;
                         }
                     }
-                    sym.prev = final_prev_index;
-                    sym.next = -1;
-                    if (final_prev_index != -1) {
-                        symbols_final[final_prev_index].next = symbols_final.size();
-                    }
-                    symbols_final.emplace_back(sym);
-                    final_prev_index = symbols_final.size() - 1;
+                    emit_symbol(sym);
                 }
             }
             if (cacheable && result_n > 0) {
@@ -1562,48 +1837,6 @@ struct llm_tokenizer_bpe_session {
         } else {
             for (const auto & word : word_collection) {
                 process_word(word.data(), word.size());
-            }
-        }
-
-        symbols = symbols_final;
-
-        if (!symbols.empty()) {
-            for (int i = 0; i != -1; i = symbols[i].next) {
-                auto & symbol = symbols[i];
-                if (symbol.n == 0) {
-                    continue;
-                }
-
-                if (use_id_pairs && symbol.id != LLAMA_TOKEN_NULL) {
-                    output.push_back(symbol.id);
-                    continue;
-                }
-
-                const std::string str = std::string(symbol.text, symbol.n);
-                const auto token = vocab.text_to_token(str);
-
-                if (token == LLAMA_TOKEN_NULL && tok_pre == LLAMA_VOCAB_PRE_TYPE_SOPRANO) {
-                    output.push_back(vocab.token_unk());
-                } else if (token == LLAMA_TOKEN_NULL) {
-                    for (auto j = str.begin(); j != str.end(); ++j) {
-                        llama_token token_multibyte = LLAMA_TOKEN_NULL;
-                        if (tokenizer.pre.byte_encode) {
-                            std::string byte_str(1, *j);
-                            token_multibyte = vocab.text_to_token(byte_str);
-                        } else {
-                            // For non-byte-encoded BPE (e.g. gemma-4), byte tokens use <0xXX> format
-                            static const char * hex = "0123456789ABCDEF";
-                            const uint8_t ch = (uint8_t)*j;
-                            const char buf[7] = { '<', '0', 'x', hex[ch >> 4], hex[ch & 15], '>', 0 };
-                            token_multibyte = vocab.text_to_token(buf);
-                        }
-                        if (token_multibyte != LLAMA_TOKEN_NULL) {
-                            output.push_back(token_multibyte);
-                        }
-                    }
-                } else {
-                    output.push_back(token);
-                }
             }
         }
     }
@@ -1778,7 +2011,6 @@ private:
     const llm_tokenizer_bpe & tokenizer;
 
     std::vector<llm_symbol> symbols;
-    std::vector<llm_symbol> symbols_final;
     llm_bigram_bpe::queue work_queue;
     llm_bpe_pretok_cache pretok_cache;
     bool pretok_cache_ready = false;
@@ -3106,6 +3338,7 @@ struct llama_vocab::impl {
     std::unordered_map<bpe_rank_key, int, pair_hash> bpe_ranks;
     llm_bpe_id_pair_table bpe_id_pairs; // (id,id)->(rank,merged); built after token_to_id
     llm_bpe_piece4_table  bpe_piece4;   // UTF-8 piece (len<=4) -> id for initial symbols
+    llm_bpe_words_table   bpe_words;    // 2–15 byte vocab piece -> ≤4 merge ids
 
     // set of all tokens that cause "end of generation"
     std::set<llama_token> special_eog_ids;
@@ -3124,6 +3357,7 @@ struct llama_vocab::impl {
     ~impl() = default;
 
     void load(llama_model_loader & ml, const LLM_KV & kv);
+    void build_bpe_fast_tables();
 
     enum llama_vocab_type get_type() const;
 
@@ -3844,6 +4078,10 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
         }
     }
     GGML_ASSERT(id_to_token.size() == token_to_id.size());
+
+    // Id-pair merge, piece4, and the load-time words table. Merges were loaded
+    // earlier as strings; token_to_id exists only here.
+    build_bpe_fast_tables();
 
     // hybriddna: the marker suffix kept k-mer ids distinct in token_to_id; erase
     // it from id_to_token so the k-mers detokenize to the bare DNA sequence. The
@@ -5741,6 +5979,79 @@ bool llama_vocab::find_bpe_id_pair(llama_token left, llama_token right, int & ra
 
 llama_token llama_vocab::find_bpe_piece4(const char * text, size_t len) const {
     return pimpl->bpe_piece4.lookup(text, len);
+}
+
+bool llama_vocab::find_bpe_words(const char * text, size_t len, llama_token * out_ids, int & out_n) const {
+    // Re-read each call so the identity harness can A/B without reloading the GGUF.
+    if (getenv("LLAMA_BPE_NO_WORDS_TABLE") != nullptr) {
+        return false;
+    }
+    return pimpl->bpe_words.lookup(text, len, out_ids, out_n);
+}
+
+void llama_vocab::impl::build_bpe_fast_tables() {
+    if (bpe_ranks.empty() || type != LLAMA_VOCAB_TYPE_BPE) {
+        return;
+    }
+    // WHY lenient skip: some GGUFs carry orphan merge strings; failing the load is
+    // worse than omitting those pairs (encode still falls back per-pair).
+    bpe_id_pairs.init(bpe_ranks.size());
+    size_t skipped = 0;
+    for (const auto & kv_pair : bpe_ranks) {
+        const std::string l_str(kv_pair.first.first);
+        const std::string r_str(kv_pair.first.second);
+        const auto it_l = token_to_id.find(l_str);
+        const auto it_r = token_to_id.find(r_str);
+        if (it_l == token_to_id.end() || it_r == token_to_id.end()) {
+            skipped++;
+            continue;
+        }
+        const std::string merged_text = l_str + r_str;
+        const auto it_m = token_to_id.find(merged_text);
+        if (it_m == token_to_id.end()) {
+            skipped++;
+            continue;
+        }
+        bpe_id_pairs.insert(it_l->second, it_r->second, kv_pair.second, it_m->second);
+    }
+    if (skipped > 0) {
+        LLAMA_LOG_WARN("%s: skipped %zu/%zu BPE merges when building id-pair table\n",
+            __func__, skipped, bpe_ranks.size());
+    }
+    bpe_piece4.init(token_to_id.size());
+    for (const auto & kv : token_to_id) {
+        if (kv.first.size() > 0 && kv.first.size() <= 4) {
+            bpe_piece4.insert(kv.first.data(), kv.first.size(), kv.second);
+        }
+    }
+    // ignore_merges answers a whole word as one id when that word is a token.
+    // A merge-valued table would disagree, so those vocabs keep the session path.
+    if (!ignore_merges) {
+        size_t n_hint = 0;
+        for (const auto & kv : token_to_id) {
+            const size_t nbyte = kv.first.size();
+            if (nbyte >= llm_bpe_words_table::MIN_KEY && nbyte <= llm_bpe_words_table::MAX_KEY) {
+                n_hint++;
+            }
+        }
+        bpe_words.init(n_hint);
+        for (const auto & kv : token_to_id) {
+            const std::string & piece = kv.first;
+            if (piece.size() < llm_bpe_words_table::MIN_KEY || piece.size() > llm_bpe_words_table::MAX_KEY) {
+                continue;
+            }
+            llama_token ids[llm_bpe_words_table::MAX_IDS];
+            int n_ids = 0;
+            if (!llm_bpe_merge_ids(bpe_id_pairs, bpe_piece4, piece.data(), piece.size(), ids,
+                    (int) llm_bpe_words_table::MAX_IDS, n_ids)) {
+                continue;
+            }
+            bpe_words.insert(piece.data(), piece.size(), ids, n_ids);
+        }
+    }
+    LLAMA_LOG_INFO("%s: bpe_id_pairs          = %zu\n", __func__, bpe_id_pairs.n);
+    LLAMA_LOG_INFO("%s: bpe_piece4            = %zu\n", __func__, bpe_piece4.n);
+    LLAMA_LOG_INFO("%s: bpe_words             = %zu\n", __func__, bpe_words.n);
 }
 
 std::vector<std::string> llama_vocab::get_bpe_merges() const {

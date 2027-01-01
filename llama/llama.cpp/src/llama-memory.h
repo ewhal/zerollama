@@ -29,6 +29,11 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
+
+    // Sliding-window rings. false keeps them on type_k / type_v.
+    bool swa_type_set;
+    ggml_type type_k_swa;
+    ggml_type type_v_swa;
 };
 
 // the tensor contexts and backend buffers of a memory instance

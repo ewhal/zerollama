@@ -210,6 +210,7 @@ llama_model_ricursive::graph::graph(const llm_graph_params & params) : llm_graph
             cb(cur, "ffn_swiglu", il);
             cur = build_lora_mm(layer.ffn_down, cur);
             cb(cur, "ffn_out", il);
+            cur = build_neuron_residual(cur, il);
         }
 
         cur = build_norm(cur, layer.ffn_post_norm, NULL, LLM_NORM_RMS, il);

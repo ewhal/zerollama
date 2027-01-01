@@ -39,7 +39,10 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                ggml_type   type_k_swa = GGML_TYPE_F16,
+                ggml_type   type_v_swa = GGML_TYPE_F16,
+                     bool   swa_types_differ = false);
 
     ~llama_memory_hybrid_iswa() = default;
 

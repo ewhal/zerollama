@@ -326,6 +326,9 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         stats.n_skips_lora++;
         return false;
     }
+    if (state.prompt.neuron_steer_hash != 0) {
+        return false;
+    }
     if (tokens.size() < (size_t) min_tokens) {
         stats.n_skips_min_tokens++;
         return false;
@@ -666,7 +669,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
-        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+        if (cur_lcp_len == (int) prompt.tokens.size()
+                && are_lora_equal(it->prompt.lora, prompt.lora)
+                && it->prompt.neuron_steer_hash == prompt.neuron_steer_hash) {
             // Saving it again is a use. The budget drops a prompt that has
             // been sitting unused, not this one.
             SRV_TRC("%s", " - prompt is already in the cache, keeping it as the newest\n");
@@ -700,7 +705,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
     const llama_tokens & new_toks = prompt.tokens.get_tokens();
     for (auto it = states.begin(); it != states.end();) {
-        if (!are_lora_equal(it->prompt.lora, prompt.lora)) {
+        if (!are_lora_equal(it->prompt.lora, prompt.lora)
+                || it->prompt.neuron_steer_hash != prompt.neuron_steer_hash) {
             ++it;
             continue;
         }
@@ -781,16 +787,20 @@ void server_prompt_cache::pop_oldest() {
 bool server_prompt_cache::contains(const server_prompt & prompt) const {
     for (const auto & state : states) {
         const int len = state.prompt.tokens.get_common_prefix(prompt.tokens);
-        if (len == (int) prompt.tokens.size() && are_lora_equal(state.prompt.lora, prompt.lora)) {
+        if (len == (int) prompt.tokens.size()
+                && are_lora_equal(state.prompt.lora, prompt.lora)
+                && state.prompt.neuron_steer_hash == prompt.neuron_steer_hash) {
             return true;
         }
     }
     return false;
 }
 
-std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const {
-    // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
-    const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
+std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best, uint64_t neuron_steer_hash_new) const {
+    // a prompt made with another lora config or neuron steer hash is cleared before the new one starts, so it counts as empty
+    const bool is_empty = prompt.tokens.empty()
+        || lora_should_clear_cache(prompt.lora, lora_new)
+        || prompt.neuron_steer_hash != neuron_steer_hash_new;
 
     lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
 
@@ -813,6 +823,10 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     for (auto it = states.cbegin(); it != states.cend(); ++it) {
         if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
             SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
+            continue;
+        }
+        if (it->prompt.neuron_steer_hash != neuron_steer_hash_new) {
+            SRV_TRC("   - prompt with length %7zu, skipping, other neuron steer hash\n", it->prompt.tokens.size());
             continue;
         }
 
@@ -851,26 +865,27 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     return it_best;
 }
 
-bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const {
+bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot, uint64_t neuron_steer_hash_new) const {
     int lcp = 0;
     float f_keep = -1.0f;
-    if (find_better(prompt, tokens_new, lora_new, lcp, f_keep) != states.cend()) {
+    if (find_better(prompt, tokens_new, lora_new, lcp, f_keep, neuron_steer_hash_new) != states.cend()) {
         return true;
     }
 
-    return disk && !lora_should_clear_cache(disk->lora, lora_new) && disk->has_better(tokens_new, lcp, n_ctx_slot, f_keep);
+    return neuron_steer_hash_new == 0 && disk && !lora_should_clear_cache(disk->lora, lora_new) && disk->has_better(tokens_new, lcp, n_ctx_slot, f_keep);
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, uint64_t neuron_steer_hash_new) {
     int lcp_best = 0;
     float f_keep_best = -1.0f;
-    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
+    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best, neuron_steer_hash_new);
 
-    if (disk && !lora_should_clear_cache(disk->lora, lora_new)) {
+    if (neuron_steer_hash_new == 0 && disk && !lora_should_clear_cache(disk->lora, lora_new)) {
         server_prompt_cache_state state;
         if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, f_keep_best)) {
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
             state.prompt.lora = disk->lora;
+            state.prompt.neuron_steer_hash = 0;
             lcp_best = state.prompt.tokens.get_common_prefix(tokens_new);
             states.push_back(std::move(state));
             it_found = std::prev(states.cend());
@@ -884,7 +899,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             const double per = it_found->prefill_s > 0.0 ? it_found->prefill_s : cost.token_s;
             best_gain = llama_warm_gain(lcp_best, per, it_found->data.size(), cost.restore());
         } else {
-            const bool slot_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
+            const bool slot_empty = prompt.tokens.empty()
+                || lora_should_clear_cache(prompt.lora, lora_new)
+                || prompt.neuron_steer_hash != neuron_steer_hash_new;
             const int slot_lcp = slot_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
             if (!slot_empty && slot_lcp > 0) {
                 best_gain = (double) slot_lcp * cost.token_s;
@@ -894,14 +911,19 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
 
     // a disk entry is used only when it keeps more of the cached prompt than the RAM hit
-    if (warm && !tokens_new.has_mtmd && !tokens_new.empty() && lora_get_enabled_ids(lora_new).empty()) {
+    // Warm disk only stores unsteered states; a steered request must not restore one.
+    if (warm && !tokens_new.has_mtmd && !tokens_new.empty()
+            && lora_get_enabled_ids(lora_new).empty()
+            && neuron_steer_hash_new == 0) {
         float warm_keep = -1.0f;
         float warm_sim  = 0.0f;
         if (it_found != states.cend()) {
             warm_keep = float(lcp_best) / it_found->prompt.tokens.size();
             warm_sim  = float(lcp_best) / tokens_new.size();
         } else {
-            const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
+            const bool is_empty = prompt.tokens.empty()
+                || lora_should_clear_cache(prompt.lora, lora_new)
+                || prompt.neuron_steer_hash != neuron_steer_hash_new;
             const int lcp0 = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
             warm_keep = is_empty ? -1.0f : float(lcp0) / prompt.tokens.size();
             warm_sim  = float(lcp0) / tokens_new.size();
@@ -963,6 +985,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                     server_tokens(toks, false),
                     std::move(ckpts),
                     lora_new,
+                    /* neuron_steer_hash */ 0,
                     -1,
                     -1,
                     std::move(entry->logits),
@@ -1165,9 +1188,13 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
                 continue;
             }
 
-            // the task would clear this slot, its state cannot be reused with another lora config
+            // the task would clear this slot, its state cannot be reused with another lora config or neuron steer hash
             if (lora_should_clear_cache(slot.prompt->lora, lora)) {
                 SLT_TRC(slot, "%s", " - skipping, other lora config\n");
+                continue;
+            }
+            if (slot.prompt->neuron_steer_hash != task.params.neuron_steer_hash) {
+                SLT_TRC(slot, "%s", " - skipping, other neuron steer hash\n");
                 continue;
             }
 
@@ -1226,7 +1253,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     // the checks above only tell if the outgoing state is worth saving
     // the cache can still hold a better start for this task, so ask it
-    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx);
+    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx, task.params.neuron_steer_hash);
 
     return { ret->id, update_cache };
 }
@@ -1249,6 +1276,9 @@ server_slot_donor server_slot_sched::select_donor(const std::vector<server_slot_
 
     for (const auto & slot : slots) {
         if (!slot.can_donate || !slot.is_processing || slot.task == nullptr || slot.id == id_slot) {
+            continue;
+        }
+        if (slot.task->params.neuron_steer_hash != task.params.neuron_steer_hash) {
             continue;
         }
 

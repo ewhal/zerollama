@@ -558,6 +558,69 @@ task_params eval_llama_cmpl_schema(
         f->eval(ctx, data);
     }
 
+    // Dense residual steer (optional). Keys are layer indexes as strings.
+    if (data.contains("neuron_residuals") && data.at("neuron_residuals").is_object()) {
+        for (auto it = data.at("neuron_residuals").begin(); it != data.at("neuron_residuals").end(); ++it) {
+            int layer = -1;
+            try {
+                layer = std::stoi(it.key());
+            } catch (...) {
+                continue;
+            }
+            if (layer < 0 || !it.value().is_array()) {
+                continue;
+            }
+            std::vector<float> vec;
+            vec.reserve(it.value().size());
+            for (const auto & v : it.value()) {
+                if (v.is_number()) {
+                    vec.push_back(v.get<float>());
+                }
+            }
+            if (!vec.empty()) {
+                params.neuron_residuals[layer] = std::move(vec);
+            }
+        }
+    }
+    // MoE residual steer: layer → expert → vector. Expert "-1" is shared.
+    if (data.contains("neuron_expert_residuals") && data.at("neuron_expert_residuals").is_object()) {
+        for (auto lit = data.at("neuron_expert_residuals").begin(); lit != data.at("neuron_expert_residuals").end(); ++lit) {
+            int layer = -1;
+            try {
+                layer = std::stoi(lit.key());
+            } catch (...) {
+                continue;
+            }
+            if (!lit.value().is_object()) {
+                continue;
+            }
+            for (auto eit = lit.value().begin(); eit != lit.value().end(); ++eit) {
+                int expert = 0;
+                try {
+                    expert = std::stoi(eit.key());
+                } catch (...) {
+                    continue;
+                }
+                if (!eit.value().is_array()) {
+                    continue;
+                }
+                std::vector<float> vec;
+                vec.reserve(eit.value().size());
+                for (const auto & v : eit.value()) {
+                    if (v.is_number()) {
+                        vec.push_back(v.get<float>());
+                    }
+                }
+                if (!vec.empty()) {
+                    params.neuron_expert_residuals[layer][expert] = std::move(vec);
+                }
+            }
+        }
+    }
+    if (data.contains("neuron_steer_hash") && data.at("neuron_steer_hash").is_number()) {
+        params.neuron_steer_hash = data.at("neuron_steer_hash").get<uint64_t>();
+    }
+
     // debugging
     {
         auto budget = params.sampling.reasoning_budget_tokens;

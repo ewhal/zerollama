@@ -183,6 +183,10 @@ llama_memory_i * llama_model_deepseek4::create_memory(const llama_memory_params 
             return il >= (int32_t) hparams.n_layer();
         };
 
+        const ggml_type type_k_swa = params.swa_type_set ? params.type_k_swa : params.type_k;
+        const ggml_type type_v_swa = params.swa_type_set ? params.type_v_swa : params.type_v;
+        const bool swa_types_differ = type_k_swa != params.type_k || type_v_swa != params.type_v;
+
         return new llama_kv_cache_iswa(
                 *this,
                 params.no_alloc,
@@ -198,7 +202,10 @@ llama_memory_i * llama_model_deepseek4::create_memory(const llama_memory_params 
                 nullptr,
                 filter_mtp,
                 nullptr,
-                nullptr);
+                nullptr,
+                type_k_swa,
+                type_v_swa,
+                swa_types_differ);
     }
 
     return new llama_kv_cache_dsv4(

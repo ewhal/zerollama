@@ -123,6 +123,7 @@ llama_model_bitnet::graph::graph(const llm_graph_params & params) : llm_graph_co
 
         cur = build_lora_mm(model.layers[il].ffn_down, cur);
         cb(cur, "ffn_down", il);
+        cur = build_neuron_residual(cur, il);
 
         cur = ggml_add(ctx0, cur, ffn_inp);
         cb(cur, "l_out", il);

@@ -481,6 +481,10 @@ llama_memory_i * llama_model_hy_v4_flash::create_memory(const llama_memory_param
     }
     llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return il < hparams.n_layer() && hparams.is_indexer_full(il); };
 
+    const ggml_type type_k_swa = params.swa_type_set ? params.type_k_swa : params.type_k;
+    const ggml_type type_v_swa = params.swa_type_set ? params.type_v_swa : params.type_v;
+    const bool swa_types_differ = type_k_swa != params.type_k || type_v_swa != params.type_v;
+
     return new llama_kv_cache_dsa_iswa(
             *this,
             params.no_alloc,
@@ -495,7 +499,12 @@ llama_memory_i * llama_model_hy_v4_flash::create_memory(const llama_memory_param
             cparams.n_ubatch,
             filter_mla,
             filter_lid,
-            nullptr);
+            nullptr,
+            nullptr,
+            nullptr,
+            type_k_swa,
+            type_v_swa,
+            swa_types_differ);
 }
 
 std::unique_ptr<llm_graph_context> llama_model_hy_v4_flash::build_arch_graph(const llm_graph_params & params) const {

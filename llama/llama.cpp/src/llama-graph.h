@@ -22,6 +22,7 @@ struct llama_layer;
 struct llama_model;
 struct llama_prec_policy;
 struct llama_hadamard;
+struct llama_neuron_steer;
 
 class llama_moe_cache;
 struct llama_weight_scales;
@@ -908,6 +909,58 @@ public:
     const llama_memory_hybrid_iswa_context * mctx;
 };
 
+// Dense residual steer: one F32[n_embd] input per layer, filled from
+// llama_neuron_steer (zeros when unset). Topology is stable across requests.
+class llm_graph_input_neuron_steer : public llm_graph_input_i {
+public:
+    llm_graph_input_neuron_steer(int64_t n_embd, int il, const llama_neuron_steer * steer)
+        : n_embd(n_embd), il(il), steer(steer) {}
+    virtual ~llm_graph_input_neuron_steer() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * vec = nullptr; // F32 [n_embd]
+
+    const int64_t n_embd = 0;
+    const int     il     = 0;
+    const llama_neuron_steer * steer = nullptr;
+};
+
+// Dense pre-down mul factors. Empty host state → ones (identity), never zeros.
+class llm_graph_input_neuron_mul : public llm_graph_input_i {
+public:
+    llm_graph_input_neuron_mul(int64_t n_ff, int il, const llama_neuron_steer * steer)
+        : n_ff(n_ff), il(il), steer(steer) {}
+    virtual ~llm_graph_input_neuron_mul() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * fac = nullptr;
+    const int64_t n_ff;
+    const int     il;
+    const llama_neuron_steer * steer = nullptr;
+};
+
+// MoE pre-down mul table [n_ff, n_expert]; empty host state → ones.
+class llm_graph_input_neuron_mul_moe : public llm_graph_input_i {
+public:
+    llm_graph_input_neuron_mul_moe(int64_t n_ff, int64_t n_expert, int il, const llama_neuron_steer * steer)
+        : n_ff(n_ff), n_expert(n_expert), il(il), steer(steer) {}
+    virtual ~llm_graph_input_neuron_mul_moe() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * table = nullptr;
+    const int64_t n_ff;
+    const int64_t n_expert;
+    const int     il;
+    const llama_neuron_steer * steer = nullptr;
+};
+
 class llm_graph_input_sampling : public llm_graph_input_i {
 public:
     llm_graph_input_sampling(std::map<llama_seq_id, llama_sampler *> samplers) :
@@ -952,6 +1005,7 @@ struct llm_graph_params {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_neuron_steer     * neuron_steer = nullptr;
 
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
@@ -1229,6 +1283,7 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_neuron_steer     * neuron_steer;
 
     const llama_hadamard * hdmd;
 
@@ -1268,6 +1323,36 @@ struct llm_graph_context {
 
     ggml_tensor * build_cvec(
              ggml_tensor * cur,
+                     int   il) const;
+
+    // Add a host-filled residual after dense FFN (zeros when unset).
+    ggml_tensor * build_neuron_residual(
+             ggml_tensor * cur,
+                     int   il) const;
+
+    // Add a host-filled residual after shared-expert FFN (zeros when unset).
+    ggml_tensor * build_neuron_shared_residual(
+             ggml_tensor * cur,
+                     int   il) const;
+
+    // Routed MoE residual: gather expert table by selected_experts, multiply by
+    // weights, add onto experts.
+    ggml_tensor * build_neuron_moe_residual(
+             ggml_tensor * experts,
+             ggml_tensor * selected_experts,
+             ggml_tensor * weights,
+                 int64_t   n_expert,
+                     int   il) const;
+
+    // Scale pre-down activation by per-channel mul factors (default ones).
+    ggml_tensor * build_neuron_mul(
+             ggml_tensor * cur,
+                     int   il) const;
+
+    // Scale MoE pre-down activation via Rows(ones-or-slots, ids).
+    ggml_tensor * build_neuron_mul_moe(
+             ggml_tensor * cur,
+             ggml_tensor * ids,
                      int   il) const;
 
     // apply the activation-side transform of a Hadamard-folded weight, if any

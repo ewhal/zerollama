@@ -227,8 +227,13 @@ llama_model_gemma3n::graph::graph(const llm_graph_params & params) :
             gate_proj = ggml_gelu(ctx0, gate_proj);
 
             cur = ggml_mul(ctx0, up_proj, gate_proj);
+            // Neuron mul: scale pre-down GeGLU activation (ones when unset).
+            cur = build_neuron_mul(cur, il);
             cur = build_lora_mm(model.layers[il].ffn_down, cur);
             cb(cur, "ffn_out", il);
+
+            // Dense residual steer before post_ffw_norm.
+            cur = build_neuron_residual(cur, il);
         }
         cur = build_norm(cur, model.layers[il].ffn_post_norm, NULL, LLM_NORM_RMS, -1);
         cb(cur, "ffn_post_norm", il);

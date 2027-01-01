@@ -137,7 +137,8 @@ struct llm_build_rwkv6_base : public llm_graph_context {
     ggml_tensor * build_rwkv6_channel_mix(const llama_layer * layer,
                                           ggml_tensor *       cur,
                                           ggml_tensor *       x_prev,
-                                          llm_arch            arch) const;
+                                          llm_arch            arch,
+                                          int                 il) const;
 
     ggml_tensor * build_rwkv6_time_mix(llm_graph_input_rs * inp,
                                        ggml_tensor *        cur,
