@@ -831,8 +831,13 @@ type llamaServerCompletionRequest struct {
 	JsonSchema      json.RawMessage `json:"json_schema,omitempty"`
 	NProbs          int             `json:"n_probs,omitempty"`
 	IDSlot          int             `json:"id_slot,omitempty"`
-	PreservedTokens []string        `json:"preserved_tokens,omitempty"`
-	LogitBias       [][]float64     `json:"logit_bias,omitempty"`
+	PreservedTokens       []string                   `json:"preserved_tokens,omitempty"`
+	LogitBias             [][]float64                `json:"logit_bias,omitempty"`
+	NeuronResiduals       map[int][]float32          `json:"neuron_residuals,omitempty"`
+	NeuronExpertResiduals map[int]map[int][]float32  `json:"neuron_expert_residuals,omitempty"`
+	NeuronMulDense        map[int][]float32          `json:"neuron_mul_dense,omitempty"`
+	NeuronMulMoE          map[int][]NeuronMulMoESlot `json:"neuron_mul_moe,omitempty"`
+	NeuronSteerHash       uint64                     `json:"neuron_steer_hash,omitempty"`
 }
 
 // schemaGrammars caches the grammars llama-server derives from JSON schemas,
@@ -1044,6 +1049,9 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		opts := api.DefaultOptions()
 		req.Options = &opts
 	}
+	if err := attachNeuronResiduals(&req, s.modelPath); err != nil {
+		return err
+	}
 
 	if err := s.sem.Acquire(ctx, 1); err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -1084,8 +1092,13 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		FreqPenalty:     req.Options.FrequencyPenalty,
 		PresPenalty:     req.Options.PresencePenalty,
 		TypicalP:        req.Options.TypicalP,
-		Seed:            req.Options.Seed,
-		PreservedTokens: llamaServerPreservedTokens(req.PreservedTokens, req.ToolCallTag),
+		Seed:                  req.Options.Seed,
+		PreservedTokens:       llamaServerPreservedTokens(req.PreservedTokens, req.ToolCallTag),
+		NeuronResiduals:       req.NeuronResiduals,
+		NeuronExpertResiduals: req.NeuronExpertResiduals,
+		NeuronMulDense:        req.NeuronMulDense,
+		NeuronMulMoE:          req.NeuronMulMoE,
+		NeuronSteerHash:       req.NeuronSteerHash,
 	}
 	if len(req.Options.LogitBias) > 0 {
 		lsReq.LogitBias = make([][]float64, 0, len(req.Options.LogitBias))
@@ -1479,6 +1492,11 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 		opts := api.DefaultOptions()
 		req.Options = &opts
 	}
+	var steerReq CompletionRequest
+	steerReq.Options = req.Options
+	if err := attachNeuronResiduals(&steerReq, s.modelPath); err != nil {
+		return err
+	}
 
 	if err := s.sem.Acquire(ctx, 1); err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -1501,6 +1519,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 	if err != nil {
 		return err
 	}
+	attachNeuronResidualsToMap(lsReq, steerReq)
 
 	buffer := &bytes.Buffer{}
 	enc := json.NewEncoder(buffer)

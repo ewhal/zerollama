@@ -291,6 +291,14 @@ func (img ImageData) HasProcessorOutput() bool {
 	return len(img.ProcessorPixelValues) > 0
 }
 
+// NeuronMulMoESlot scales one routed-expert pre-down channel on llama-server
+// (mirrors llama_neuron_steer::mul_moe_slot).
+type NeuronMulMoESlot struct {
+	Expert  int     `json:"expert"`
+	Channel int     `json:"channel"`
+	Factor  float32 `json:"factor"`
+}
+
 type CompletionRequest struct {
 	Prompt  string
 	Format  json.RawMessage
@@ -334,12 +342,15 @@ type CompletionRequest struct {
 	Steps       int32  `json:"steps,omitempty"`
 	Seed        int64  `json:"seed,omitempty"`
 
-	// NeuronResiduals and NeuronExpertResiduals are summed down-projection
-	// vectors for the legacy runner. NeuronSteerHash fingerprints the pushes
+	// NeuronResiduals / NeuronExpertResiduals are summed down-projection
+	// residual vectors (mode=add); NeuronMulDense / NeuronMulMoE are pre-down
+	// multiplicative scales (mode=mul). NeuronSteerHash fingerprints the pushes
 	// so a KV slot is not reused across a different steer.
-	NeuronResiduals       map[int][]float32         `json:"neuron_residuals,omitempty"`
-	NeuronExpertResiduals map[int]map[int][]float32 `json:"neuron_expert_residuals,omitempty"`
-	NeuronSteerHash       uint64                    `json:"neuron_steer_hash,omitempty"`
+	NeuronResiduals       map[int][]float32          `json:"neuron_residuals,omitempty"`
+	NeuronExpertResiduals map[int]map[int][]float32  `json:"neuron_expert_residuals,omitempty"`
+	NeuronMulDense        map[int][]float32          `json:"neuron_mul_dense,omitempty"`
+	NeuronMulMoE          map[int][]NeuronMulMoESlot `json:"neuron_mul_moe,omitempty"`
+	NeuronSteerHash       uint64                     `json:"neuron_steer_hash,omitempty"`
 }
 
 type DoneReason int

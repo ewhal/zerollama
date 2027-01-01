@@ -1425,6 +1425,13 @@ func (s *llmServer) HasExited() bool {
 	return false
 }
 
+func (s *llamaServer) Completion(ctx context.Context, req CompletionRequest, fn func(CompletionResponse)) error {
+	if err := attachNeuronResiduals(&req, s.modelPath); err != nil {
+		return err
+	}
+	return s.llmServer.Completion(ctx, req, fn)
+}
+
 func (s *llmServer) Completion(ctx context.Context, req CompletionRequest, fn func(CompletionResponse)) error {
 	slog.Debug("completion request", "images", len(req.Images), "prompt", len(req.Prompt), "format", string(req.Format))
 	logutil.Trace("completion request", "prompt", req.Prompt)
