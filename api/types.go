@@ -1875,6 +1875,21 @@ type StatusResponse struct {
 	Slurm *SlurmStatus `json:"slurm,omitempty"`
 	// ModalitySidecars lists supervised loopback modality sidecars when any are registered.
 	ModalitySidecars []ModalitySidecarStatus `json:"modality_sidecars,omitempty"`
+	// SleepSteer lists active Neural Sleep Steering fast-memory profiles when any namespaces are active.
+	SleepSteer []SleepSteerProfileStatus `json:"sleep_steer,omitempty"`
+}
+
+// SleepSteerProfileStatus describes one active Neural Sleep Steering
+// fast-memory profile on GET /api/status.
+type SleepSteerProfileStatus struct {
+	Namespace     string    `json:"namespace"`
+	ActiveCycleID string    `json:"active_cycle_id"`
+	ModelName     string    `json:"model_name"`
+	BlobDigest    string    `json:"blob_digest,omitempty"`
+	NeuronCount   int       `json:"neuron_count"`
+	RollbackDepth int       `json:"rollback_depth"`
+	Forced        bool      `json:"forced,omitempty"`
+	ActivatedAt   time.Time `json:"activated_at,omitempty"`
 }
 
 // ModalitySidecarStatus describes one supervised loopback modality sidecar

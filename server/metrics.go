@@ -3,12 +3,14 @@ package server
 import (
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/ollama/ollama/agentstats"
+	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/server/modality/loopbackproc"
 )
 
@@ -95,6 +97,7 @@ func (s *Server) MetricsHandler(c *gin.Context) {
 	writeCounter("zerollama_runner_crashes_total", "Runner/process crash or exit errors", metricsRunnerCrashes.Load())
 	writeRouterMetrics(&b)
 	writeModalitySidecarMetrics(&b, loopbackproc.DefaultRegistry)
+	writeSleepSteerMetrics(&b, s.collectSleepSteerStatus())
 	writeAgentTelemetryMetrics(&b, agentstats.TelemetrySnapshot())
 
 	c.Data(http.StatusOK, "text/plain; version=0.0.4; charset=utf-8", []byte(b.String()))
@@ -124,6 +127,32 @@ func writeModalitySidecarMetrics(b *strings.Builder, reg *loopbackproc.Registry)
 			idleSec = st.IdleDuration.Seconds()
 		}
 		fmt.Fprintf(b, "zerollama_modality_sidecar_idle_seconds{name=%q} %g\n", st.Name, idleSec)
+	}
+}
+
+func writeSleepSteerMetrics(b *strings.Builder, profiles []api.SleepSteerProfileStatus) {
+	sorted := make([]api.SleepSteerProfileStatus, 0, len(profiles))
+	for _, p := range profiles {
+		if p.ActiveCycleID == "" {
+			continue
+		}
+		sorted = append(sorted, p)
+	}
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Namespace != sorted[j].Namespace {
+			return sorted[i].Namespace < sorted[j].Namespace
+		}
+		return sorted[i].ModelName < sorted[j].ModelName
+	})
+
+	fmt.Fprintf(b, "# HELP zerollama_sleep_steer_active_profiles Number of currently active Neural Sleep Steering namespaces\n")
+	fmt.Fprintf(b, "# TYPE zerollama_sleep_steer_active_profiles gauge\n")
+	fmt.Fprintf(b, "zerollama_sleep_steer_active_profiles %d\n", len(sorted))
+
+	fmt.Fprintf(b, "# HELP zerollama_sleep_steer_namespace_pushes Number of active neuron steering pushes per steered namespace\n")
+	fmt.Fprintf(b, "# TYPE zerollama_sleep_steer_namespace_pushes gauge\n")
+	for _, p := range sorted {
+		fmt.Fprintf(b, "zerollama_sleep_steer_namespace_pushes{namespace=%q,model=%q} %d\n", p.Namespace, p.ModelName, p.NeuronCount)
 	}
 }
 

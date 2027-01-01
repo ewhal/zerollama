@@ -2620,6 +2620,34 @@ components:
             no modality sidecars are registered.
           items:
             $ref: "#/components/schemas/ModalitySidecarStatus"
+        sleep_steer:
+          type: array
+          description: >
+            Active Neural Sleep Steering fast-memory profiles across namespaces.
+            Omitted when no steered namespaces are active.
+          items:
+            $ref: "#/components/schemas/SleepSteerProfileStatus"
+    SleepSteerProfileStatus:
+      type: object
+      description: Summary of one active Neural Sleep Steering fast-memory profile on GET /api/status
+      properties:
+        namespace:
+          type: string
+        active_cycle_id:
+          type: string
+        model_name:
+          type: string
+        blob_digest:
+          type: string
+        neuron_count:
+          type: integer
+        rollback_depth:
+          type: integer
+        forced:
+          type: boolean
+        activated_at:
+          type: string
+          format: date-time
     ModalitySidecarStatus:
       type: object
       description: Point-in-time status of one supervised loopback modality sidecar on GET /api/status
@@ -8482,6 +8510,292 @@ paths:
                 $ref: "#/components/schemas/SleepSteerActiveResponse"
         "400":
           description: Invalid namespace
+  /api/atlas/{model}:
+    get:
+      tags: [Neurons & Atlas]
+      summary: Get Living Atlas snapshot summary for a GGUF model
+      operationId: atlasModel
+      parameters:
+        - name: model
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Static weight atlas summary with linked catalog records
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          description: Invalid or unsupported model (e.g. MLX safetensors)
+        "404":
+          description: Model or atlas snapshot not found
+  /api/atlas/{model}/layers/{layer}:
+    get:
+      tags: [Neurons & Atlas]
+      summary: Inspect a single layer in the Living Atlas snapshot
+      operationId: atlasLayer
+      parameters:
+        - name: model
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: layer
+          in: path
+          required: true
+          description: Layer index (e.g. `9` or `L9`)
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Per-layer norms, tensors, steerability, and linked catalog rows
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          description: Invalid layer index or unsupported model
+        "404":
+          description: Model, atlas snapshot, or layer not found
+  /api/atlas/{model}/tokens:
+    get:
+      tags: [Neurons & Atlas]
+      summary: Search tokenizer vocabulary and cosine neighbors in the Living Atlas
+      operationId: atlasTokens
+      parameters:
+        - name: model
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: k
+          in: query
+          required: false
+          schema:
+            type: integer
+        - name: scan
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Lexical and cosine token matches
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          description: Invalid query parameter or unsupported model
+        "404":
+          description: Model or atlas snapshot not found
+  /api/atlas/{model}/observe:
+    get:
+      tags: [Neurons & Atlas]
+      summary: Proxy live neuron activation observations from the loaded Go-engine runner
+      operationId: atlasObserve
+      parameters:
+        - name: model
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: channels
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: layer
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Live observation payload from the loaded runner
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          description: Invalid or non-GGUF model
+        "404":
+          description: Model not loaded or observe disabled on runner
+  /api/atlas/{model}/discover:
+    get:
+      tags: [Neurons & Atlas]
+      summary: Proxy live neuron discovery data from the loaded Go-engine runner
+      operationId: atlasDiscover
+      parameters:
+        - name: model
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: layer
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Live discovery payload from the loaded runner
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          description: Invalid or non-GGUF model
+        "404":
+          description: Model not loaded or discover disabled on runner
+  /api/neurons:
+    get:
+      tags: [Neurons & Atlas]
+      summary: List model names present in the neuron catalog
+      operationId: neuronsModels
+      parameters:
+        - name: model
+          in: query
+          required: false
+          description: Optional local model name whose attached catalog overlay should be included
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Catalog model names
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  models:
+                    type: array
+                    items:
+                      type: string
+  /api/neurons/column-norms:
+    post:
+      tags: [Neurons & Atlas]
+      summary: Compute per-channel L2 norms for a GGUF layer's ffn_down tensor
+      operationId: neuronsColumnNorms
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model, layer]
+              properties:
+                model:
+                  type: string
+                layer:
+                  type: integer
+                expert:
+                  type: integer
+      responses:
+        "200":
+          description: Per-channel column norms and model fingerprint
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          description: Invalid request or unsupported architecture/layer
+        "403":
+          description: Disallowed by ZEROLLAMA_NEURON_MAP policy
+        "404":
+          description: Model not found
+  /api/neurons/attach:
+    post:
+      tags: [Neurons & Atlas]
+      summary: Attach a neuron catalog file or inline catalog JSON to a local model manifest
+      operationId: neuronsAttach
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model]
+              properties:
+                model:
+                  type: string
+                path:
+                  type: string
+                catalog:
+                  type: object
+                  additionalProperties: true
+      responses:
+        "200":
+          description: Attached catalog path
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  model:
+                    type: string
+                  path:
+                    type: string
+        "400":
+          description: Invalid request or catalog payload
+        "403":
+          description: Disallowed by ZEROLLAMA_NEURON_MAP policy
+        "404":
+          description: Model not found
+  /api/neurons/{model}/{action}:
+    get:
+      tags: [Neurons & Atlas]
+      summary: Search or look up catalog neurons for a model
+      description: >
+        Dispatches sub-paths under `/api/neurons/{model}/`:
+        - `action = "search"` searches catalog entries (with optional `?q=` query string).
+        - `action = "{layer}/{neuron}"` (e.g. `L9/n7601` or `9/7601`) looks up a single neuron record.
+        Any other sub-path returns `404`.
+      operationId: neuronsModelAction
+      parameters:
+        - name: model
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: action
+          in: path
+          required: true
+          description: Either `search` or `{layer}/{neuron}` (e.g. `L9/n7601`)
+          schema:
+            type: string
+        - name: q
+          in: query
+          required: false
+          description: Search filter when `action` is `search`
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Search results or neuron record
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          description: Invalid layer/neuron path token
+        "404":
+          description: Neuron or sub-path not found
   /openapi.yaml:
     get:
       tags: [Meta]

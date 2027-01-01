@@ -2780,6 +2780,7 @@ func NewCLI() *cobra.Command {
 		NewBlobsCommand(),
 		NewConfigCommand(),
 		NewSleepCommand(),
+		NewNeuronsCommand(),
 		NewFleetCommand(),
 		NewStorageCommand(),
 		NewWeightsCommand(),

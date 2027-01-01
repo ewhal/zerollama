@@ -2118,6 +2118,7 @@ func (s *Server) GenerateRoutes(rc *ollama.Registry) (http.Handler, error) {
 	r.POST("/api/copy", s.CopyHandler)
 	s.registerWeightEditRoutes(r)
 	s.registerSleepSteerRoutes(r)
+	s.registerNeuronRoutes(r)
 	r.POST("/api/repair", s.RepairHandler)
 	r.POST("/api/experimental/web_search", s.WebSearchExperimentalHandler)
 	r.POST("/api/experimental/web_fetch", s.WebFetchExperimentalHandler)

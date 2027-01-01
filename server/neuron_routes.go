@@ -12,6 +12,42 @@ import (
 	"github.com/ollama/ollama/server/neuroncatalog"
 )
 
+// registerNeuronRoutes mounts the Living Atlas (/api/atlas/*) and Neuron
+// Catalog (/api/neurons/*) HTTP routes onto r.
+func (s *Server) registerNeuronRoutes(r *gin.Engine) {
+	// Living Atlas
+	r.GET("/api/atlas/:model", s.AtlasModelHandler)
+	r.GET("/api/atlas/:model/layers/:layer", s.AtlasLayerHandler)
+	r.GET("/api/atlas/:model/tokens", s.AtlasTokensHandler)
+	r.GET("/api/atlas/:model/observe", s.AtlasObserveHandler)
+	r.GET("/api/atlas/:model/discover", s.AtlasDiscoverHandler)
+
+	// Neuron Catalog
+	r.GET("/api/neurons", s.NeuronsModelsHandler)
+	r.POST("/api/neurons/column-norms", s.NeuronColumnNormsHandler)
+	r.POST("/api/neurons/attach", s.NeuronAttachHandler)
+	// Single wildcard under :model avoids Gin radix conflict between static
+	// "search" and param ":layer/:neuron" children on the same :model node.
+	r.GET("/api/neurons/:model/*action", s.NeuronModelDispatchHandler)
+}
+
+// NeuronModelDispatchHandler dispatches GET /api/neurons/:model/*action to
+// either NeuronSearchHandler (action == "search") or neuronLookupByTokens
+// (action == "<layer>/<neuron>").
+func (s *Server) NeuronModelDispatchHandler(c *gin.Context) {
+	action := strings.TrimPrefix(c.Param("action"), "/")
+	if action == "search" {
+		s.NeuronSearchHandler(c)
+		return
+	}
+	parts := strings.Split(action, "/")
+	if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
+		s.neuronLookupByTokens(c, c.Param("model"), parts[0], parts[1])
+		return
+	}
+	c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+}
+
 // NeuronsModelsHandler lists catalog model names.
 func (s *Server) NeuronsModelsHandler(c *gin.Context) {
 	path := catalogPathForName(c.Query("model"))
@@ -51,9 +87,10 @@ func (s *Server) NeuronSearchHandler(c *gin.Context) {
 // NeuronLookupHandler serves GET /api/neurons/:model/:layer/:neuron
 // e.g. /api/neurons/qwen3-8b/L9/n7601
 func (s *Server) NeuronLookupHandler(c *gin.Context) {
-	model := c.Param("model")
-	layerTok := c.Param("layer")
-	neuronTok := c.Param("neuron")
+	s.neuronLookupByTokens(c, c.Param("model"), c.Param("layer"), c.Param("neuron"))
+}
+
+func (s *Server) neuronLookupByTokens(c *gin.Context, model, layerTok, neuronTok string) {
 	id, err := joinNeuronPath(layerTok, neuronTok)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})

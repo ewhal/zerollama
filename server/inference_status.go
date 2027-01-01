@@ -18,6 +18,7 @@ func (s *Server) statusResponse(ctx context.Context) api.StatusResponse {
 		Inference:        s.inferenceStatus(ctx),
 		Slurm:            s.slurmStatus(ctx),
 		ModalitySidecars: modalitySidecarStatuses(),
+		SleepSteer:       s.collectSleepSteerStatus(),
 	}
 }
 
