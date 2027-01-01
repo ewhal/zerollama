@@ -42,6 +42,7 @@ func BindChatCompletionRequest(body []byte) (ChatCompletionRequest, error) {
 			req.Options = underlayZerollamaOptions(req.Options, z)
 		}
 	}
+	req.Options = foldSleepSteerRaw(req.Options, raw)
 	if eb, ok := raw["extra_body"]; ok {
 		mergeChatExtraBody(&req, eb)
 	}
@@ -188,6 +189,75 @@ func mergeChatExtraBody(req *ChatCompletionRequest, extra json.RawMessage) {
 			req.Options = mergeZerollamaOptions(req.Options, z)
 		}
 	}
+	req.Options = foldSleepSteerRaw(req.Options, flat)
+}
+
+func hasSleepNamespaceOpt(opts map[string]any) bool {
+	if opts == nil {
+		return false
+	}
+	if s, ok := opts["sleep_namespace"].(string); ok && strings.TrimSpace(s) != "" {
+		return true
+	}
+	if z, ok := opts["zerollama"].(map[string]any); ok {
+		if s, ok := z["sleep_namespace"].(string); ok && strings.TrimSpace(s) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSleepSteerDisableOpt(opts map[string]any) bool {
+	if opts == nil {
+		return false
+	}
+	if _, ok := opts["sleep_steer_disable"]; ok {
+		return true
+	}
+	if z, ok := opts["zerollama"].(map[string]any); ok {
+		if _, ok := z["sleep_steer_disable"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// foldSleepSteerRaw folds sleep_namespace, sleep_steer_disable, and neurons from
+// top-level JSON or extra_body into options without overwriting explicit values.
+func foldSleepSteerRaw(opts map[string]any, raw map[string]json.RawMessage) map[string]any {
+	if len(raw) == 0 {
+		return opts
+	}
+	if !hasSleepNamespaceOpt(opts) {
+		if ns := rawString(raw["sleep_namespace"]); ns != "" {
+			if opts == nil {
+				opts = map[string]any{}
+			}
+			opts["sleep_namespace"] = ns
+		}
+	}
+	if !hasSleepSteerDisableOpt(opts) {
+		if b, ok := rawBool(raw["sleep_steer_disable"]); ok {
+			if opts == nil {
+				opts = map[string]any{}
+			}
+			opts["sleep_steer_disable"] = b
+		}
+	}
+	if opts == nil || opts["neurons"] == nil {
+		if _, exists := opts["neurons"]; !exists {
+			if rawN, ok := raw["neurons"]; ok && len(rawN) > 0 {
+				var neurons []any
+				if json.Unmarshal(rawN, &neurons) == nil && neurons != nil {
+					if opts == nil {
+						opts = map[string]any{}
+					}
+					opts["neurons"] = neurons
+				}
+			}
+		}
+	}
+	return opts
 }
 
 // foldFlatZerollamaRaw lifts allowlisted flat harness keys into options.zerollama.

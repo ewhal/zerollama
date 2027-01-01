@@ -1969,3 +1969,191 @@ func TestTranscriptionWriterPassesWhisperJSON(t *testing.T) {
 		t.Fatalf("got %q", out.Text)
 	}
 }
+
+func TestOpenAIMiddleware_SleepSteerHeadersAndPrecedence(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("chat completions headers", func(t *testing.T) {
+		var captured *api.ChatRequest
+		r := gin.New()
+		r.Use(ChatMiddleware(), captureRequestMiddleware(&captured))
+		r.POST("/v1/chat/completions", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{
+			"model": "qwen3.5:9b",
+			"messages": [{"role":"user","content":"hi"}]
+		}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(HeaderSleepNamespace, "  hdr-chat  ")
+		req.Header.Set(HeaderSleepSteerDisable, "TRUE")
+
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d body %s", w.Code, w.Body.String())
+		}
+		if captured.Options["sleep_namespace"] != "hdr-chat" {
+			t.Fatalf("sleep_namespace = %v, want hdr-chat", captured.Options["sleep_namespace"])
+		}
+		if captured.Options["sleep_steer_disable"] != true {
+			t.Fatalf("sleep_steer_disable = %v, want true", captured.Options["sleep_steer_disable"])
+		}
+	})
+
+	t.Run("chat completions body beats headers", func(t *testing.T) {
+		var captured *api.ChatRequest
+		r := gin.New()
+		r.Use(ChatMiddleware(), captureRequestMiddleware(&captured))
+		r.POST("/v1/chat/completions", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{
+			"model": "qwen3.5:9b",
+			"messages": [{"role":"user","content":"hi"}],
+			"sleep_namespace": "body-ns",
+			"sleep_steer_disable": false
+		}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(HeaderSleepNamespace, "hdr-ns")
+		req.Header.Set(HeaderSleepSteerDisable, "1")
+
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d body %s", w.Code, w.Body.String())
+		}
+		if captured.Options["sleep_namespace"] != "body-ns" {
+			t.Fatalf("body sleep_namespace should win over header: got %v", captured.Options["sleep_namespace"])
+		}
+		if captured.Options["sleep_steer_disable"] != false {
+			t.Fatalf("body sleep_steer_disable=false should win over header: got %v", captured.Options["sleep_steer_disable"])
+		}
+	})
+
+	t.Run("chat completions nested zerollama sleep_namespace beats header", func(t *testing.T) {
+		var captured *api.ChatRequest
+		r := gin.New()
+		r.Use(ChatMiddleware(), captureRequestMiddleware(&captured))
+		r.POST("/v1/chat/completions", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{
+			"model": "qwen3.5:9b",
+			"messages": [{"role":"user","content":"hi"}],
+			"options": {"zerollama": {"sleep_namespace": "nested-ns"}}
+		}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(HeaderSleepNamespace, "hdr-ns")
+
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d body %s", w.Code, w.Body.String())
+		}
+		if _, exists := captured.Options["sleep_namespace"]; exists {
+			t.Fatalf("header must not shadow nested options.zerollama.sleep_namespace: %v", captured.Options)
+		}
+		z, ok := captured.Options["zerollama"].(map[string]any)
+		if !ok || z["sleep_namespace"] != "nested-ns" {
+			t.Fatalf("nested zerollama.sleep_namespace lost: %v", captured.Options)
+		}
+	})
+
+	t.Run("responses headers and body-beats-header", func(t *testing.T) {
+		var captured *api.ChatRequest
+		r := gin.New()
+		r.Use(ResponsesMiddleware(), captureRequestMiddleware(&captured))
+		r.POST("/v1/responses", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{
+			"model": "qwen3.5:9b",
+			"input": "hi"
+		}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(HeaderSleepNamespace, "hdr-resp")
+		req.Header.Set(HeaderSleepSteerDisable, "yes")
+
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d body %s", w.Code, w.Body.String())
+		}
+		if captured.Options["sleep_namespace"] != "hdr-resp" {
+			t.Fatalf("sleep_namespace = %v, want hdr-resp", captured.Options["sleep_namespace"])
+		}
+		if captured.Options["sleep_steer_disable"] != true {
+			t.Fatalf("sleep_steer_disable = %v, want true", captured.Options["sleep_steer_disable"])
+		}
+
+		// Body wins over header on /v1/responses.
+		captured = nil
+		req2 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{
+			"model": "qwen3.5:9b",
+			"input": "hi",
+			"extra_body": {"sleep_namespace": "body-resp", "sleep_steer_disable": false}
+		}`))
+		req2.Header.Set("Content-Type", "application/json")
+		req2.Header.Set(HeaderSleepNamespace, "hdr-resp")
+		req2.Header.Set(HeaderSleepSteerDisable, "1")
+
+		w2 := httptest.NewRecorder()
+		r.ServeHTTP(w2, req2)
+		if w2.Code != http.StatusOK {
+			t.Fatalf("status %d body %s", w2.Code, w2.Body.String())
+		}
+		if captured.Options["sleep_namespace"] != "body-resp" {
+			t.Fatalf("body sleep_namespace should win: got %v", captured.Options["sleep_namespace"])
+		}
+		if captured.Options["sleep_steer_disable"] != false {
+			t.Fatalf("body sleep_steer_disable=false should win: got %v", captured.Options["sleep_steer_disable"])
+		}
+	})
+
+	t.Run("completions headers and falsey disable header", func(t *testing.T) {
+		var captured *api.GenerateRequest
+		r := gin.New()
+		r.Use(CompletionsMiddleware(), captureRequestMiddleware(&captured))
+		r.POST("/v1/completions", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/completions", strings.NewReader(`{
+			"model": "qwen3.5:9b",
+			"prompt": "hi"
+		}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(HeaderSleepNamespace, "hdr-cmpl")
+		req.Header.Set(HeaderSleepSteerDisable, "1")
+
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d body %s", w.Code, w.Body.String())
+		}
+		if captured.Options["sleep_namespace"] != "hdr-cmpl" {
+			t.Fatalf("sleep_namespace = %v, want hdr-cmpl", captured.Options["sleep_namespace"])
+		}
+		if captured.Options["sleep_steer_disable"] != true {
+			t.Fatalf("sleep_steer_disable = %v, want true", captured.Options["sleep_steer_disable"])
+		}
+
+		// Falsey disable header must not set sleep_steer_disable; body namespace wins over header.
+		captured = nil
+		req2 := httptest.NewRequest(http.MethodPost, "/v1/completions", strings.NewReader(`{
+			"model": "qwen3.5:9b",
+			"prompt": "hi",
+			"extra_body": {"sleep_namespace": "body-cmpl"}
+		}`))
+		req2.Header.Set("Content-Type", "application/json")
+		req2.Header.Set(HeaderSleepNamespace, "hdr-cmpl")
+		req2.Header.Set(HeaderSleepSteerDisable, "false")
+
+		w2 := httptest.NewRecorder()
+		r.ServeHTTP(w2, req2)
+		if w2.Code != http.StatusOK {
+			t.Fatalf("status %d body %s", w2.Code, w2.Body.String())
+		}
+		if captured.Options["sleep_namespace"] != "body-cmpl" {
+			t.Fatalf("body sleep_namespace should win: got %v", captured.Options["sleep_namespace"])
+		}
+		if _, exists := captured.Options["sleep_steer_disable"]; exists {
+			t.Fatalf("falsey disable header should not set sleep_steer_disable: %v", captured.Options)
+		}
+	})
+}

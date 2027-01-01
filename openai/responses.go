@@ -525,11 +525,14 @@ type ResponsesRequest struct {
 	// Compression is the same object as /v1/chat/completions (also extra_body.compression).
 	Compression *api.ChatCompressionConfig `json:"compression,omitempty"`
 	// PromptCacheKey pins L3 + server placeholder sticky elide_from (also extra_body).
-	PromptCacheKey *string         `json:"prompt_cache_key,omitempty"`
-	SessionID      *string         `json:"session_id,omitempty"`
-	CacheReset     *bool           `json:"cache_reset,omitempty"`
-	ExtraBody      json.RawMessage `json:"extra_body,omitempty"`
-	ServiceTier    string          `json:"service_tier,omitempty"`
+	PromptCacheKey    *string         `json:"prompt_cache_key,omitempty"`
+	SessionID         *string         `json:"session_id,omitempty"`
+	CacheReset        *bool           `json:"cache_reset,omitempty"`
+	SleepNamespace    *string         `json:"sleep_namespace,omitempty"`
+	SleepSteerDisable *bool           `json:"sleep_steer_disable,omitempty"`
+	Neurons           []any           `json:"neurons,omitempty"`
+	ExtraBody         json.RawMessage `json:"extra_body,omitempty"`
+	ServiceTier       string          `json:"service_tier,omitempty"`
 }
 
 // FromResponsesRequest converts a ResponsesRequest to api.ChatRequest.
@@ -538,6 +541,7 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 	foldResponsesSessionCache(&r)
 	foldResponsesLogitBias(&r)
 	foldResponsesReasoningBudget(&r)
+	foldResponsesSleepSteer(&r)
 	if err := rejectUnsupportedResponsesFields(r); err != nil {
 		return nil, err
 	}
@@ -686,6 +690,15 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 	if r.CacheReset != nil && *r.CacheReset {
 		options["cache_reset"] = true
 	}
+	if r.SleepNamespace != nil && strings.TrimSpace(*r.SleepNamespace) != "" {
+		options["sleep_namespace"] = strings.TrimSpace(*r.SleepNamespace)
+	}
+	if r.SleepSteerDisable != nil {
+		options["sleep_steer_disable"] = *r.SleepSteerDisable
+	}
+	if r.Neurons != nil {
+		options["neurons"] = r.Neurons
+	}
 
 	// Convert tools from Responses API format to api.Tool format, then apply
 	// tool_choice (none omits; named function keeps that tool only).
@@ -817,6 +830,44 @@ func foldResponsesReasoningBudget(req *ResponsesRequest) {
 	}
 	if json.Unmarshal(req.ExtraBody, &extra) == nil {
 		req.ReasoningBudgetTokens = extra.ReasoningBudgetTokens
+	}
+}
+
+func foldResponsesSleepSteer(req *ResponsesRequest) {
+	if req == nil || len(req.ExtraBody) == 0 {
+		return
+	}
+	var extra struct {
+		SleepNamespace    *string        `json:"sleep_namespace"`
+		SleepSteerDisable *bool          `json:"sleep_steer_disable"`
+		Neurons           []any          `json:"neurons"`
+		Options           map[string]any `json:"options"`
+	}
+	if json.Unmarshal(req.ExtraBody, &extra) != nil {
+		return
+	}
+	if req.SleepNamespace == nil || strings.TrimSpace(*req.SleepNamespace) == "" {
+		if s, ok := extra.Options["sleep_namespace"].(string); ok && strings.TrimSpace(s) != "" {
+			trimmed := strings.TrimSpace(s)
+			req.SleepNamespace = &trimmed
+		} else if extra.SleepNamespace != nil && strings.TrimSpace(*extra.SleepNamespace) != "" {
+			trimmed := strings.TrimSpace(*extra.SleepNamespace)
+			req.SleepNamespace = &trimmed
+		}
+	}
+	if req.SleepSteerDisable == nil {
+		if b, ok := extra.Options["sleep_steer_disable"].(bool); ok {
+			req.SleepSteerDisable = &b
+		} else if extra.SleepSteerDisable != nil {
+			req.SleepSteerDisable = extra.SleepSteerDisable
+		}
+	}
+	if req.Neurons == nil {
+		if ns, ok := extra.Options["neurons"].([]any); ok && ns != nil {
+			req.Neurons = ns
+		} else if extra.Neurons != nil {
+			req.Neurons = extra.Neurons
+		}
 	}
 }
 

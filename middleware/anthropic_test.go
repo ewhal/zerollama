@@ -3032,3 +3032,108 @@ func containsString(values []string, target string) bool {
 	}
 	return false
 }
+
+func TestAnthropicMessagesMiddleware_SleepSteerHeadersAndExtraBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("headers set sleep_namespace and sleep_steer_disable", func(t *testing.T) {
+		var captured *api.ChatRequest
+		r := gin.New()
+		r.Use(AnthropicMessagesMiddleware(), captureAnthropicRequest(&captured))
+		r.POST("/v1/messages", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+		body := `{
+			"model": "qwen3.5:9b",
+			"max_tokens": 32,
+			"messages": [{"role":"user","content":"hi"}]
+		}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(HeaderSleepNamespace, "  claude-ops  ")
+		req.Header.Set(HeaderSleepSteerDisable, "Yes")
+
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d body %s", w.Code, w.Body.String())
+		}
+		if captured.Options["sleep_namespace"] != "claude-ops" {
+			t.Fatalf("sleep_namespace = %v, want claude-ops", captured.Options["sleep_namespace"])
+		}
+		if captured.Options["sleep_steer_disable"] != true {
+			t.Fatalf("sleep_steer_disable = %v, want true", captured.Options["sleep_steer_disable"])
+		}
+	})
+
+	t.Run("extra_body sleep_namespace, sleep_steer_disable, neurons beat headers", func(t *testing.T) {
+		var captured *api.ChatRequest
+		r := gin.New()
+		r.Use(AnthropicMessagesMiddleware(), captureAnthropicRequest(&captured))
+		r.POST("/v1/messages", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+		body := `{
+			"model": "qwen3.5:9b",
+			"max_tokens": 32,
+			"messages": [{"role":"user","content":"hi"}],
+			"extra_body": {
+				"sleep_namespace": "body-anthropic",
+				"sleep_steer_disable": false,
+				"neurons": [{"layer": 4, "n": 19, "raw": 0.35}]
+			}
+		}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(HeaderSleepNamespace, "hdr-anthropic")
+		req.Header.Set(HeaderSleepSteerDisable, "true")
+
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d body %s", w.Code, w.Body.String())
+		}
+		if captured.Options["sleep_namespace"] != "body-anthropic" {
+			t.Fatalf("sleep_namespace = %v, want body-anthropic", captured.Options["sleep_namespace"])
+		}
+		if captured.Options["sleep_steer_disable"] != false {
+			t.Fatalf("sleep_steer_disable = %v, want false", captured.Options["sleep_steer_disable"])
+		}
+		ns, ok := captured.Options["neurons"].([]any)
+		if !ok || len(ns) != 1 {
+			t.Fatalf("neurons = %#v, want 1-element slice", captured.Options["neurons"])
+		}
+	})
+
+	t.Run("top-level flattened sleep_namespace, sleep_steer_disable, neurons", func(t *testing.T) {
+		var captured *api.ChatRequest
+		r := gin.New()
+		r.Use(AnthropicMessagesMiddleware(), captureAnthropicRequest(&captured))
+		r.POST("/v1/messages", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+		body := `{
+			"model": "qwen3.5:9b",
+			"max_tokens": 32,
+			"messages": [{"role":"user","content":"hi"}],
+			"sleep_namespace": "sdk-flat",
+			"sleep_steer_disable": true,
+			"neurons": [{"layer": 0, "n": 8, "raw": -0.2}]
+		}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d body %s", w.Code, w.Body.String())
+		}
+		if captured.Options["sleep_namespace"] != "sdk-flat" {
+			t.Fatalf("sleep_namespace = %v, want sdk-flat", captured.Options["sleep_namespace"])
+		}
+		if captured.Options["sleep_steer_disable"] != true {
+			t.Fatalf("sleep_steer_disable = %v, want true", captured.Options["sleep_steer_disable"])
+		}
+		ns, ok := captured.Options["neurons"].([]any)
+		if !ok || len(ns) != 1 {
+			t.Fatalf("neurons = %#v, want 1-element slice", captured.Options["neurons"])
+		}
+	})
+}

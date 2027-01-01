@@ -2365,3 +2365,67 @@ func TestResponsesRejectsUnrepresentableContent(t *testing.T) {
 		})
 	}
 }
+
+func TestFromResponsesRequest_ExtraBodySleepSteerAndNeurons(t *testing.T) {
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(`{
+		"model": "qwen3.5:9b",
+		"input": "hi",
+		"extra_body": {
+			"sleep_namespace": "  ops-resp  ",
+			"sleep_steer_disable": true,
+			"neurons": [{"layer": 2, "n": 11, "raw": 0.4}]
+		}
+	}`), &req); err != nil {
+		t.Fatal(err)
+	}
+	chatReq, err := FromResponsesRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chatReq.Options["sleep_namespace"] != "ops-resp" {
+		t.Fatalf("sleep_namespace = %v, want ops-resp", chatReq.Options["sleep_namespace"])
+	}
+	if chatReq.Options["sleep_steer_disable"] != true {
+		t.Fatalf("sleep_steer_disable = %v, want true", chatReq.Options["sleep_steer_disable"])
+	}
+	ns, ok := chatReq.Options["neurons"].([]any)
+	if !ok || len(ns) != 1 {
+		t.Fatalf("neurons = %#v, want 1-element slice", chatReq.Options["neurons"])
+	}
+}
+
+func TestFromResponsesRequest_TopLevelSleepSteerBeatsExtraBody(t *testing.T) {
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(`{
+		"model": "qwen3.5:9b",
+		"input": "hi",
+		"sleep_namespace": "top-ns",
+		"sleep_steer_disable": false,
+		"neurons": [{"layer": 5, "n": 3, "raw": 0.1}],
+		"extra_body": {
+			"sleep_namespace": "extra-ns",
+			"sleep_steer_disable": true,
+			"neurons": [{"layer": 1, "n": 1, "raw": 0.9}]
+		}
+	}`), &req); err != nil {
+		t.Fatal(err)
+	}
+	chatReq, err := FromResponsesRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chatReq.Options["sleep_namespace"] != "top-ns" {
+		t.Fatalf("sleep_namespace = %v, want top-ns", chatReq.Options["sleep_namespace"])
+	}
+	if chatReq.Options["sleep_steer_disable"] != false {
+		t.Fatalf("sleep_steer_disable = %v, want false", chatReq.Options["sleep_steer_disable"])
+	}
+	ns, ok := chatReq.Options["neurons"].([]any)
+	if !ok || len(ns) != 1 {
+		t.Fatalf("neurons = %#v", chatReq.Options["neurons"])
+	}
+	if m, ok := ns[0].(map[string]any); !ok || m["layer"] != float64(5) {
+		t.Fatalf("neurons[0] = %#v, want layer 5", ns[0])
+	}
+}

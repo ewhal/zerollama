@@ -325,3 +325,122 @@ func TestBindChatCompletionRequest_extraBodyStore(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestBindChatCompletionRequest_TopLevelSleepSteerAndNeurons(t *testing.T) {
+	body := []byte(`{
+		"model": "qwen3.5:9b",
+		"messages": [{"role":"user","content":"hi"}],
+		"sleep_namespace": "  ops-concise  ",
+		"sleep_steer_disable": true,
+		"neurons": [{"layer": 1, "n": 42, "raw": 0.25}]
+	}`)
+	if err := CheckUnknownChatCompletionFields(body); err != nil {
+		t.Fatalf("unexpected unknown-field error: %v", err)
+	}
+	req, err := BindChatCompletionRequest(body)
+	if err != nil {
+		t.Fatalf("BindChatCompletionRequest: %v", err)
+	}
+	if req.Options["sleep_namespace"] != "ops-concise" {
+		t.Fatalf("sleep_namespace = %v, want ops-concise", req.Options["sleep_namespace"])
+	}
+	if req.Options["sleep_steer_disable"] != true {
+		t.Fatalf("sleep_steer_disable = %v, want true", req.Options["sleep_steer_disable"])
+	}
+	neurons, ok := req.Options["neurons"].([]any)
+	if !ok || len(neurons) != 1 {
+		t.Fatalf("neurons = %#v, want 1-element slice", req.Options["neurons"])
+	}
+	out, err := FromChatRequest(req)
+	if err != nil {
+		t.Fatalf("FromChatRequest: %v", err)
+	}
+	if out.Options["sleep_namespace"] != "ops-concise" {
+		t.Fatalf("out sleep_namespace = %v", out.Options["sleep_namespace"])
+	}
+	if out.Options["sleep_steer_disable"] != true {
+		t.Fatalf("out sleep_steer_disable = %v", out.Options["sleep_steer_disable"])
+	}
+	if ns, ok := out.Options["neurons"].([]any); !ok || len(ns) != 1 {
+		t.Fatalf("out neurons = %#v", out.Options["neurons"])
+	}
+}
+
+func TestBindChatCompletionRequest_ExtraBodySleepSteerAndNeurons(t *testing.T) {
+	body := []byte(`{
+		"model": "qwen3.5:9b",
+		"messages": [{"role":"user","content":"hi"}],
+		"extra_body": {
+			"sleep_namespace": "  coding-ns  ",
+			"sleep_steer_disable": false,
+			"neurons": [{"layer": 3, "n": 7, "raw": -0.1}]
+		}
+	}`)
+	req, err := BindChatCompletionRequest(body)
+	if err != nil {
+		t.Fatalf("BindChatCompletionRequest: %v", err)
+	}
+	if req.Options["sleep_namespace"] != "coding-ns" {
+		t.Fatalf("sleep_namespace = %v, want coding-ns", req.Options["sleep_namespace"])
+	}
+	if req.Options["sleep_steer_disable"] != false {
+		t.Fatalf("sleep_steer_disable = %v, want false", req.Options["sleep_steer_disable"])
+	}
+	if ns, ok := req.Options["neurons"].([]any); !ok || len(ns) != 1 {
+		t.Fatalf("neurons = %#v, want 1-element slice", req.Options["neurons"])
+	}
+}
+
+func TestBindChatCompletionRequest_SleepSteerPrecedence(t *testing.T) {
+	t.Run("explicit options wins over top-level and extra_body", func(t *testing.T) {
+		body := []byte(`{
+			"model": "qwen3.5:9b",
+			"messages": [{"role":"user","content":"hi"}],
+			"sleep_namespace": "from-top",
+			"sleep_steer_disable": true,
+			"neurons": [{"layer": 0, "n": 1, "raw": 0.1}],
+			"options": {
+				"sleep_namespace": "from-options",
+				"sleep_steer_disable": false,
+				"neurons": [{"layer": 9, "n": 9, "raw": 0.9}]
+			},
+			"extra_body": {
+				"sleep_namespace": "from-extra",
+				"sleep_steer_disable": true,
+				"neurons": [{"layer": 2, "n": 2, "raw": 0.2}]
+			}
+		}`)
+		req, err := BindChatCompletionRequest(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if req.Options["sleep_namespace"] != "from-options" {
+			t.Fatalf("sleep_namespace = %v, want from-options", req.Options["sleep_namespace"])
+		}
+		if req.Options["sleep_steer_disable"] != false {
+			t.Fatalf("sleep_steer_disable = %v, want false", req.Options["sleep_steer_disable"])
+		}
+		ns, ok := req.Options["neurons"].([]any)
+		if !ok || len(ns) != 1 {
+			t.Fatalf("neurons = %#v", req.Options["neurons"])
+		}
+		if m, ok := ns[0].(map[string]any); !ok || m["layer"] != float64(9) {
+			t.Fatalf("neurons[0] = %#v, want layer 9", ns[0])
+		}
+	})
+
+	t.Run("blank sleep_namespace is ignored", func(t *testing.T) {
+		body := []byte(`{
+			"model": "qwen3.5:9b",
+			"messages": [{"role":"user","content":"hi"}],
+			"sleep_namespace": "   "
+		}`)
+		req, err := BindChatCompletionRequest(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := req.Options["sleep_namespace"]; ok {
+			t.Fatalf("blank sleep_namespace should be ignored, got %v", req.Options["sleep_namespace"])
+		}
+	})
+}

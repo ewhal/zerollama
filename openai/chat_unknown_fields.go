@@ -52,6 +52,11 @@ var chatCompletionPassthroughFields = []string{
 	"fulfillment",
 	"fulfill_mode",
 	"priority_mode",
+	// Neural sleep steering & neuron steering (SDK-flattened extra_body keys).
+	// Folded into options.{sleep_namespace,sleep_steer_disable,neurons} in chat_extras.go.
+	"sleep_namespace",
+	"sleep_steer_disable",
+	"neurons",
 }
 
 // chatCompletionZerollamaFlatFields are top-level / extra_body keys folded into

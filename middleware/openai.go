@@ -26,6 +26,137 @@ import (
 // maxDecompressedBodySize limits the size of a decompressed request body
 const maxDecompressedBodySize = 20 << 20
 
+// HTTP headers for Neural Sleep Steering passthrough across OpenAI and Anthropic surfaces.
+const (
+	HeaderSleepNamespace    = "X-Zerollama-Sleep-Namespace"
+	HeaderSleepSteerDisable = "X-Zerollama-Sleep-Steer-Disable"
+)
+
+func hasSleepNamespaceOption(opts map[string]any) bool {
+	if opts == nil {
+		return false
+	}
+	if s, ok := opts["sleep_namespace"].(string); ok && strings.TrimSpace(s) != "" {
+		return true
+	}
+	if z, ok := opts["zerollama"].(map[string]any); ok {
+		if s, ok := z["sleep_namespace"].(string); ok && strings.TrimSpace(s) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSleepSteerDisableOption(opts map[string]any) bool {
+	if opts == nil {
+		return false
+	}
+	if _, ok := opts["sleep_steer_disable"]; ok {
+		return true
+	}
+	if z, ok := opts["zerollama"].(map[string]any); ok {
+		if _, ok := z["sleep_steer_disable"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// applySleepSteerHeaders folds X-Zerollama-Sleep-Namespace and
+// X-Zerollama-Sleep-Steer-Disable headers into opts without overwriting values
+// already provided in the request body.
+func applySleepSteerHeaders(c *gin.Context, opts map[string]any) map[string]any {
+	if c == nil {
+		return opts
+	}
+	if ns := strings.TrimSpace(c.GetHeader(HeaderSleepNamespace)); ns != "" && !hasSleepNamespaceOption(opts) {
+		if opts == nil {
+			opts = make(map[string]any)
+		}
+		opts["sleep_namespace"] = ns
+	}
+	if disable := strings.ToLower(strings.TrimSpace(c.GetHeader(HeaderSleepSteerDisable))); (disable == "1" || disable == "true" || disable == "yes") && !hasSleepSteerDisableOption(opts) {
+		if opts == nil {
+			opts = make(map[string]any)
+		}
+		opts["sleep_steer_disable"] = true
+	}
+	return opts
+}
+
+func foldSleepSteerRawMap(opts map[string]any, raw map[string]json.RawMessage) map[string]any {
+	if len(raw) == 0 {
+		return opts
+	}
+	if !hasSleepNamespaceOption(opts) {
+		if v, ok := raw["sleep_namespace"]; ok && len(v) > 0 {
+			var s string
+			if json.Unmarshal(v, &s) == nil && strings.TrimSpace(s) != "" {
+				if opts == nil {
+					opts = make(map[string]any)
+				}
+				opts["sleep_namespace"] = strings.TrimSpace(s)
+			}
+		}
+	}
+	if !hasSleepSteerDisableOption(opts) {
+		if v, ok := raw["sleep_steer_disable"]; ok && len(v) > 0 {
+			var b bool
+			if json.Unmarshal(v, &b) == nil {
+				if opts == nil {
+					opts = make(map[string]any)
+				}
+				opts["sleep_steer_disable"] = b
+			}
+		}
+	}
+	if _, exists := opts["neurons"]; !exists {
+		if v, ok := raw["neurons"]; ok && len(v) > 0 {
+			var neurons []any
+			if json.Unmarshal(v, &neurons) == nil && neurons != nil {
+				if opts == nil {
+					opts = make(map[string]any)
+				}
+				opts["neurons"] = neurons
+			}
+		}
+	}
+	return opts
+}
+
+// applySleepSteerBody extracts sleep_namespace, sleep_steer_disable, and neurons
+// from raw JSON body (options, top-level, extra_body.options, extra_body) into opts
+// without overwriting already-present keys.
+func applySleepSteerBody(body []byte, opts map[string]any) map[string]any {
+	if len(body) == 0 {
+		return opts
+	}
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(body, &raw) != nil {
+		return opts
+	}
+	if rawOpts, ok := raw["options"]; ok && len(rawOpts) > 0 {
+		var sub map[string]json.RawMessage
+		if json.Unmarshal(rawOpts, &sub) == nil {
+			opts = foldSleepSteerRawMap(opts, sub)
+		}
+	}
+	opts = foldSleepSteerRawMap(opts, raw)
+	if ebRaw, ok := raw["extra_body"]; ok && len(ebRaw) > 0 {
+		var eb map[string]json.RawMessage
+		if json.Unmarshal(ebRaw, &eb) == nil {
+			if ebOptsRaw, ok := eb["options"]; ok && len(ebOptsRaw) > 0 {
+				var ebOpts map[string]json.RawMessage
+				if json.Unmarshal(ebOptsRaw, &ebOpts) == nil {
+					opts = foldSleepSteerRawMap(opts, ebOpts)
+				}
+			}
+			opts = foldSleepSteerRawMap(opts, eb)
+		}
+	}
+	return opts
+}
+
 type BaseWriter struct {
 	gin.ResponseWriter
 }
@@ -494,6 +625,8 @@ func CompletionsMiddleware() gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, err.Error()))
 			return
 		}
+		genReq.Options = applySleepSteerBody(body, genReq.Options)
+		genReq.Options = applySleepSteerHeaders(c, genReq.Options)
 
 		if err := json.NewEncoder(&b).Encode(genReq); err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, err.Error()))
@@ -595,6 +728,7 @@ func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, err.Error()))
 			return
 		}
+		chatReq.Options = applySleepSteerHeaders(c, chatReq.Options)
 		if chatReq.ThinkFromAlias {
 			// Survives JSON re-encode of ChatRequest (ThinkFromAlias is json:"-").
 			c.Set("think_from_alias", true)
@@ -720,6 +854,7 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, err.Error()))
 			return
 		}
+		chatReq.Options = applySleepSteerHeaders(c, chatReq.Options)
 
 		// Clients can retain reasoning effort when switching to a non-thinking
 		// model. Ignore that effort, but preserve explicit Ollama think overrides.
