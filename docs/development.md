@@ -50,6 +50,63 @@ make test-runtime    # Python runtime pytest suite (runtime/)
 make audit-patches   # llama/patches/*.patch topic/hotspot/duplicate report
 ```
 
+## Prebuilt Releases & Installer
+
+Prebuilt `darwin-arm64`, `linux-amd64`, and `linux-arm64` binaries are built and published with `SHA256SUMS` by [`.github/workflows/release.yaml`](../.github/workflows/release.yaml) on `v*` tag pushes (or manual `workflow_dispatch`).
+
+Install via the zero-dependency POSIX installer [`scripts/install.sh`](../scripts/install.sh) (fail-closed SHA-256 verification):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ewhal/zerollama/master/scripts/install.sh | sh
+./scripts/install.sh --version v0.40.25 --dir "$HOME/.local/bin"
+./scripts/install.sh --dry-run --version v0.1.0   # preview resolved target & URLs
+```
+
+## Config & Profiles
+
+Zerollama supports a declarative `~/.zerollama/config.yaml` (override via `ZEROLLAMA_CONFIG`) alongside environment variables and serve-time presets:
+
+```bash
+zerollama config init                         # write starter ~/.zerollama/config.yaml
+zerollama config dump --changed-only          # inspect effective values + source (env/yaml/default)
+zerollama config validate                     # check active configuration for errors/warnings
+
+zerollama serve --profile agent               # agent-tuned defaults (prefix reuse / concurrency)
+zerollama serve --profile low-vram            # memory-constrained preset (e.g. q8_0 KV cache)
+zerollama serve --profile throughput          # high-throughput batching preset
+```
+
+## Neural Sleep Steering
+
+Fast-memory activation steering consolidates, assesses, and activates per-namespace neuron profiles on Go-engine models without retraining weights:
+
+```bash
+zerollama neurons index <model>               # build neuron catalog index
+zerollama neurons map <model>                 # map candidate MLP channels
+zerollama neurons calibrate-residual <model>  # record per-layer residual L2 medians
+
+zerollama sleep steer consolidate <model>     # propose & assess a candidate steering cycle
+zerollama sleep steer status [--namespace ns] # inspect active profile and recent cycles
+zerollama sleep steer activate <cycle-id>     # promote an assessed cycle to active
+zerollama sleep steer rollback [--namespace ns] # revert to previous active profile
+zerollama sleep steer reset [--namespace ns]  # clear active fast-memory steering
+```
+
+HTTP control plane endpoints live under `/api/sleep/steer/*` (`GET /api/sleep/steer/active`, `GET|POST /api/sleep/steer/cycles`, `POST /api/sleep/steer/cycles/{id}/assess`, `POST /api/sleep/steer/cycles/{id}/activate`, `POST /api/sleep/steer/rollback`, `POST /api/sleep/steer/reset`).
+
+## Slow-Memory SLEEP & Reset Bridge
+
+Offline slow-memory consolidation (LoRA/QLoRA training, retention gating, and local deployment transitions) is driven by [`scripts/training/sleep_lab.py`](../scripts/training/sleep_lab.py):
+
+```bash
+python3 scripts/training/sleep_lab.py fixture --profile development_v1
+python3 scripts/training/sleep_lab.py assess --cycle-dir <dir> --fixture <f> --cycle 1 --new-group <g> --previous <p> --candidate <c> --exported <e>
+python3 scripts/training/sleep_lab.py promote --cycle-dir <dir> --expected-generation 0 [--ollama-host http://127.0.0.1:11434]
+python3 scripts/training/sleep_lab.py rollback --namespace-dir <dir> --expected-generation 1
+```
+
+**Fast-to-slow reset bridge:** promoting or rolling back a slow-memory SLEEP generation automatically clears the namespace's active fast-memory steering profile (and notifies `POST /api/sleep/steer/reset` when `--ollama-host` is set) so stale steering vectors do not stack on newly updated weights. Pass `--keep-fast-memory` only when intentionally preserving active fast-memory steering across a transition.
+
 ## macOS (Apple Silicon)
 
 macOS Apple Silicon supports **Metal** built into the main binary for **GGUF** models — no CUDA steps required. For **runtime admission** on unified memory (Phase 11/13), autoconfig picks `apple_silicon.yaml` and probes via `metal-unified`.
